@@ -134,7 +134,7 @@ class SafetyTests(unittest.TestCase):
         self.assertAlmostEqual(backend.last_receipt["latency_ms"], 12)
         self.assertEqual(backend.last_receipt["source_sequence"], self.permit.sequence)
         with patch.object(controller.time, "monotonic", return_value=10.06):
-            with self.assertRaisesRegex(RuntimeError, "50 ms"):
+            with self.assertRaisesRegex(RuntimeError, "状态超过 50 毫秒"):
                 backend.send("right", True)
         self.assertEqual(len(events), 1)
         with patch.object(controller.time, "monotonic", side_effect=(10.07, 10.071)):

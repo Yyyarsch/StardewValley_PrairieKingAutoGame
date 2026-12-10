@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from functools import partial
 import hashlib
 import importlib.metadata
+from io import BytesIO
 import json
 import math
 import os
@@ -15,11 +16,24 @@ import shutil
 import sys
 import time
 import traceback
+from zipfile import ZipFile
 
 PROJECT = Path(__file__).resolve().parents[2]
 TOTAL_STAGES = 13  # The original campaign reports global whichWave values 0 through 12.
 TRAIN_LOG = "train.log"
 MAX_NAVIGATION_RETRIES = 3
+MIN_TIMESTEPS, MAX_TIMESTEPS = 10000, 10000000
+CHECKPOINT_SCHEMA = 4
+OPERATIONAL_SETTINGS = frozenset(("total_timesteps", "save_freq", "min_available_mb", "max_tree_rss_mb"))
+
+
+def prepend_worker_pythonpath():
+    source = str(PROJECT / "src")
+    existing = os.environ.get("PYTHONPATH")
+    entries = existing.split(os.pathsep) if existing else []
+    normalized_source = os.path.normcase(source)
+    entries = [entry for entry in entries if os.path.normcase(os.path.abspath(entry)) != normalized_source]
+    os.environ["PYTHONPATH"] = os.pathsep.join([source, *entries])
 
 
 def load_config(value="real_game"):
@@ -27,9 +41,11 @@ def load_config(value="real_game"):
     if not path.is_file():
         raise ValueError("Only original-game training is supported. Old simulated profiles were removed.")
     config = json.loads(path.read_text(encoding="utf-8"))
-    if config.get("schema") != 5 or config.get("task") != "original-game":
-        raise ValueError("Expected rule-optimization config schema 5; upload the entire latest src directory")
-    limits = {"seed": (0, 100000), "session_episodes": (0, 20), "n_envs": (1, 8),
+    if config.get("schema") != 7 or config.get("task") != "original-game":
+        raise ValueError("Expected tactical config schema 7; upload the entire latest src directory")
+    if "session_episodes" in config:
+        raise ValueError("Schema 7 uses total_timesteps")
+    limits = {"seed": (0, 100000), "total_timesteps": (MIN_TIMESTEPS, MAX_TIMESTEPS), "n_envs": (1, 4),
         "n_steps": (16, 2048), "batch_size": (8, 256), "n_epochs": (1, 8),
         "torch_threads": (1, 4), "save_freq": (10000, 1000000),
         "max_tree_rss_mb": (256, 8192), "min_available_mb": (1024, 8192)}
@@ -39,13 +55,18 @@ def load_config(value="real_game"):
     rollout = config["n_steps"] * config["n_envs"]
     if rollout > 8192 or rollout % config["batch_size"]:
         raise ValueError("Bound rollout memory and use whole batches")
-    for key, low, high in (("learning_rate", 1e-6, .001), ("gamma", .9, .9999), ("ent_coef", 0, .1)):
+    for key, low, high in (("learning_rate", 1e-6, .001), ("learning_rate_end", 1e-6, .001),
+                          ("gamma", .9, .9999), ("gae_lambda", 0, 1), ("ent_coef", 0, .1)):
         if type(config.get(key)) not in (int, float) or not math.isfinite(config[key]) or not low <= config[key] <= high:
             raise ValueError(f"Invalid PPO parameter: {key}")
-    if config["device"] != "cpu" or type(config["net_arch"]) is not list or not 1 <= len(config["net_arch"]) <= 2:
-        raise ValueError("Use the supported small CPU MLP")
-    if any(type(size) is not int or not 8 <= size <= 128 for size in config["net_arch"]):
-        raise ValueError("Network exceeds the bounded actor contract")
+    if config["learning_rate_end"] > config["learning_rate"]:
+        raise ValueError("The final learning rate must not exceed the starting learning rate")
+    arch = config.get("net_arch")
+    if (config["device"] != "cpu" or type(arch) is not dict or set(arch) != {"pi", "vf"}
+            or any(type(layers) is not list or not 1 <= len(layers) <= 2
+                   or any(type(size) is not int or not 8 <= size <= 256 for size in layers)
+                   for layers in arch.values())):
+        raise ValueError("Use bounded CPU MLP layers for both pi and vf")
     startup = config.get("startup")
     if startup != {"resume": "auto"}:
         raise ValueError("Configure automatic matching-checkpoint resume; evaluate separately with evaluate.py")
@@ -53,22 +74,22 @@ def load_config(value="real_game"):
     if (type(env) is not dict or set(env) != {"ports", "action_repeat", "max_steps", "timeout",
                                            "time_cost_scale_seconds", "time_cost_max_multiplier"}
             or type(env["ports"]) is not list or len(env["ports"]) != config["n_envs"]
+            or any(type(port) is not int or not 1024 <= port <= 65535 for port in env["ports"])
             or len(set(env["ports"])) != len(env["ports"])):
         raise ValueError("Each environment needs a distinct original-game endpoint")
     for key, low, high in (("action_repeat", 1, 8), ("max_steps", 0, 0), ("timeout", 5, 120),
                           ("time_cost_scale_seconds", 10, 600), ("time_cost_max_multiplier", 1, 10)):
         if type(env[key]) is not int or not low <= env[key] <= high:
             raise ValueError(f"Invalid original environment setting: {key}")
-    if config["n_envs"] != 1:
-        raise ValueError("Whole-game session completion currently requires n_envs=1; parallel end coordination is not yet implemented")
-    if any(type(port) is not int or not 1024 <= port <= 65535 for port in env["ports"]):
-        raise ValueError("Invalid original training port")
-    signs = {"victory": 1, "pre_final_boss": 1, "game_over": -1, "life_lost": -1, "kills": 1, "coin_value": 1,
-             "items_picked": 1, "items_used": 1, "missed_coin_value": -1, "missed_items": -1, "seconds": -1}
+    signs = {"victory": 1, "pre_final_boss": 1, "deathless_bonus": 1, "stage_cleared": 1,
+             "life_lost": -1, "game_over": -1, "damage_dealt": 1, "kills": 1, "items_picked": 1,
+             "missed_items": -1, "coin_value": 1, "missed_coin_value": -1, "items_used": 0, "seconds": -1}
     if type(config["rewards"]) is not dict or set(config["rewards"]) != set(signs):
         raise ValueError("Incomplete original event rewards")
     for key, value in config["rewards"].items():
-        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value * signs[key] <= 100:
+        sign = signs[key]
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not (0 < value * sign <= 100 if sign else value == 0)):
             raise ValueError(f"Invalid event reward: {key}")
     output = (PROJECT / config["output"]).resolve()
     model_root = (PROJECT / "build/rl").resolve()
@@ -96,7 +117,10 @@ def resolve_resume(output, requested="auto"):
             raise ValueError("No latest checkpoint to resume")
         return checkpoint
     path = Path(requested)
-    return path.resolve() if path.is_absolute() else (PROJECT / path).resolve()
+    path = (PROJECT / path).resolve()
+    if path.suffix == ".zip" and not path.stem.endswith((".pending", ".recovery")):
+        return resolve_checkpoint(path.parent, path.stem) or path
+    return path
 
 
 def resolve_selected_model(output):
@@ -132,49 +156,45 @@ def resolve_checkpoint(output, name):
 
 
 def contract(config):
+    from prairieking_training.normalization import CLIP_OBS, CLIP_REWARD, EPSILON
     return {"origin": "stardew-original", "engine": config["engine"],
-        "control": "rule-preferences-v1", "progression": "complete-episode-pre-final-boss-v2",
+        "control": "tactical-macro-step-v3", "progression": "continuous-full-rollout-v1",
+        "normalization": {"clip_obs": CLIP_OBS, "clip_reward": CLIP_REWARD, "epsilon": EPSILON},
         **{key: config[key] for key in ("rewards", "n_steps", "n_envs", "batch_size", "n_epochs",
-            "learning_rate", "gamma", "ent_coef", "net_arch")},
+            "learning_rate", "learning_rate_end", "gamma", "gae_lambda", "ent_coef", "net_arch")},
         "environment": {key: config["environment"][key] for key in
                         ("action_repeat", "max_steps", "time_cost_scale_seconds", "time_cost_max_multiplier")}}
 
 
-def trim_terminal_padding(buffer, actual_steps):
-    """Keep the final terminal reward; remove rows that never stepped the game."""
-    capacity = buffer.buffer_size
-    if buffer.n_envs != 1 or buffer.generator_ready or not 1 <= actual_steps <= capacity:
-        raise ValueError("Invalid final rollout boundary")
-    if actual_steps == capacity:
-        return 0
-    for name in ("observations", "actions", "rewards", "returns", "episode_starts", "values", "log_probs", "advantages"):
-        array = getattr(buffer, name)
-        if array.shape[:2] != (capacity, 1):
-            raise ValueError("Unsupported PPO rollout layout")
-        setattr(buffer, name, array[:actual_steps])
-    buffer.buffer_size = buffer.pos = actual_steps
-    return capacity - actual_steps
+def linear_schedule(start, end):
+    return lambda remaining: end + (start - end) * max(0.0, min(1.0, remaining))
 
 
 def read_bundle(path, config=None):
     from prairieking.real_observation import metadata
+    from prairieking_training.normalization import read_stats
     path = Path(path).resolve()
     document = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    if (document.get("schema") != 2 or document.get("origin") != "stardew-original"
+    if (document.get("schema") != CHECKPOINT_SCHEMA or document.get("origin") != "stardew-original"
             or document.get("observation") != metadata()
             or hashlib.sha256(path.read_bytes()).hexdigest() != document.get("sha256")):
-        raise ValueError("Expected a matching original-game rule preference model and JSON")
+        raise ValueError("Expected a matching normalized tactical PPO checkpoint and JSON")
+    # Early schema-7 manifests recorded these budgets as contract fields.
+    document["training_contract"] = {key: value for key, value in document["training_contract"].items()
+                                     if key not in OPERATIONAL_SETTINGS}
     if config is not None and document["training_contract"] != contract(config):
         raise ValueError("Original engine or training contract changed; choose a compatible model")
+    read_stats(path, document)
     return document
 
 
-def parameter_fingerprint(model):
-    checksum = hashlib.sha256()
-    for name, value in model.policy.state_dict().items():
-        checksum.update(name.encode("utf-8"))
-        checksum.update(value.detach().cpu().numpy().tobytes())
-    return checksum.hexdigest()
+def load_verified_model(path, document, **kwargs):
+    from stable_baselines3 import PPO
+
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != document["sha256"]:
+        raise ValueError("Checkpoint changed after validation")
+    return PPO.load(BytesIO(data), device="cpu", **kwargs)
 
 
 def check_model_finite(model):
@@ -207,24 +227,6 @@ def verify_checkpoint(archive, model):
     return {"reload": True, "parameters_equal": True, "optimizer_finite": True}
 
 
-def accept_episode(archive, config, model):
-    """Accept a completed training round and its artifact, not a win-rate claim."""
-    document = read_bundle(archive, config)
-    report = document.get("training_episode") or {}
-    metrics = report.get("metrics", {})
-    reason = metrics.get("terminal_reason")
-    event = {"game_over": "game_over", "before_final_boss_defeat": "pre_final_boss"}.get(reason)
-    if (report.get("source") != "original-ppo-training" or event is None
-            or metrics.get("time_limit") is not False or metrics.get(event) != 1 or metrics.get("victory") != 0
-            or report.get("updates_this_episode", 0) <= 0 or report.get("parameters_changed") is not True
-            or report.get("num_timesteps") != model.num_timesteps or report.get("ppo_updates") != model._n_updates
-            or document.get("num_timesteps") != model.num_timesteps
-            or document.get("ppo_updates") != model._n_updates
-            or document.get("checkpoint_validation") != {"reload": True, "parameters_equal": True, "optimizer_finite": True}):
-        raise ValueError("Episode acceptance failed; preserve the checkpoint and do not restart the game")
-    return report
-
-
 def episode_progress(metrics):
     # 'world' distinguishes themes and does not determine campaign order.
     waves = {wave for _, wave in metrics["levels"] if type(wave) is int and 0 <= wave < TOTAL_STAGES}
@@ -234,56 +236,12 @@ def episode_progress(metrics):
             "final_boss_threshold_reached": metrics["terminal_reason"] == "before_final_boss_defeat"}
 
 
-def copy_checkpoint(source, archive):
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    for suffix in (".zip", ".json"):
-        shutil.copy2(source.with_suffix(suffix), archive.with_suffix(suffix))
-
-
-def record_episode(output, report):
-    # The rolling pair has already passed acceptance. Keep its exact bytes for later evaluation.
-    archive = output / report["checkpoint"]
-    copy_checkpoint(output / "latest.zip", archive)
-    print(f"[RL archived] {archive} + {archive.with_suffix('.json').name}", flush=True)
-    entry = {"recorded_at": datetime.now(timezone.utc).isoformat(), **report}
-    with (output / "episodes.jsonl").open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(entry, allow_nan=False) + "\n")
-
-
-def compare_training_episodes(previous, current):
-    before, after = previous["metrics"], current["metrics"]
-    comparison = {"previous_steps": previous["num_timesteps"],
-                  "stage_delta": episode_progress(after)["reached_stages"] - episode_progress(before)["reached_stages"],
-                  "return_delta": after["r"] - before["r"]}
-    for key in ("life_lost", "item_pickup_rate"):
-        old, new = before.get(key), after.get(key)
-        comparison[key + "_delta"] = None if old is None or new is None else new - old
-    comparison["goal_seconds_delta"] = (
-        after["seconds"] - before["seconds"] if before.get("pre_final_boss") and after.get("pre_final_boss") else None)
-    return comparison
-
-
-def save_model(model, output, name, config, report=None, publish=False, training_episode=None):
-    from prairieking.real_observation import metadata
-    # Validate reload before replacing the last committed model/manifest pair.
-    check_model_finite(model)
-    output.mkdir(parents=True, exist_ok=True)
-    staging = output / (name + ".pending.zip")
-    model.save(str(staging), exclude=["_last_obs", "_last_original_obs", "_last_episode_starts",
-                                    "ep_info_buffer", "ep_success_buffer"])
-    validation = verify_checkpoint(staging, model)
-    artifact = output / (name + ".zip")
-    document = {"schema": 2, "origin": "stardew-original", "observation": metadata(),
-        "config": config, "training_contract": contract(config), "num_timesteps": model.num_timesteps,
-        "ppo_updates": model._n_updates,
-        "sha256": hashlib.sha256(staging.read_bytes()).hexdigest(), "evaluation": report,
-        "training_episode": training_episode, "checkpoint_validation": validation,
-        "source_checkpoint": name + ".zip", "saved_at": datetime.now(timezone.utc).isoformat(),
-        "versions": {package: importlib.metadata.version(package)
-                     for package in ("numpy", "gymnasium", "stable-baselines3", "torch", "psutil")}}
-    pending = artifact.with_suffix(".pending.json")
-    pending.write_text(json.dumps(document, indent=2), encoding="utf-8")
-    recovery = output / (name + ".recovery.zip")
+def commit_checkpoint(artifact):
+    staging = artifact.with_suffix(".pending.zip")
+    pending = staging.with_suffix(".json")
+    if not matching_pair(staging):
+        raise OSError("Pending checkpoint does not match its manifest")
+    recovery = artifact.with_suffix(".recovery.zip")
     if matching_pair(artifact):
         shutil.copy2(artifact, recovery)
         shutil.copy2(artifact.with_suffix(".json"), recovery.with_suffix(".json"))
@@ -291,13 +249,54 @@ def save_model(model, output, name, config, report=None, publish=False, training
     os.replace(pending, artifact.with_suffix(".json"))
     if not matching_pair(artifact):
         raise OSError("Checkpoint verification failed; recovery files were preserved")
-    print(f"[RL saved] {artifact} + {name}.json; steps={model.num_timesteps}; PPO_updates={model._n_updates}", flush=True)
     for path in (recovery, recovery.with_suffix(".json")):
         path.unlink(missing_ok=True)
+
+
+def copy_checkpoint(source, archive):
+    # The normalizer travels inside the ZIP, so one commit covers both.
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    staging = archive.with_suffix(".pending.zip")
+    shutil.copy2(source, staging)
+    shutil.copy2(source.with_suffix(".json"), staging.with_suffix(".json"))
+    commit_checkpoint(archive)
+
+
+def record_episode(output, report):
+    entry = {"recorded_at": datetime.now(timezone.utc).isoformat(), **report}
+    with (output / "episodes.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, allow_nan=False) + "\n")
+
+
+def save_model(model, output, name, config, *, normalization, report=None, publish=False):
+    from prairieking.real_observation import metadata
+    from prairieking_training.normalization import MEMBER, encode_stats
+
+    check_model_finite(model)
+    stats_data, stats_manifest = encode_stats(normalization, config["gamma"])
+    output.mkdir(parents=True, exist_ok=True)
+    artifact = output / (name + ".zip")
+    staging = output / (name + ".pending.zip")
+    model.save(str(staging), exclude=["_last_obs", "_last_original_obs", "_last_episode_starts",
+                                    "ep_info_buffer", "ep_success_buffer"])
+    with ZipFile(staging, "a") as model_zip:
+        model_zip.writestr(MEMBER, stats_data)
+    validation = verify_checkpoint(staging, model)
+    document = {"schema": CHECKPOINT_SCHEMA, "origin": "stardew-original", "observation": metadata(),
+        "config": config, "training_contract": contract(config), "num_timesteps": model.num_timesteps,
+        "ppo_updates": model._n_updates, "normalization": stats_manifest,
+        "sha256": hashlib.sha256(staging.read_bytes()).hexdigest(), "evaluation": report,
+        "checkpoint_validation": validation, "source_checkpoint": name + ".zip",
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "versions": {package: importlib.metadata.version(package)
+                     for package in ("numpy", "gymnasium", "stable-baselines3", "torch", "psutil")}}
+    staging.with_suffix(".json").write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
+    commit_checkpoint(artifact)
+    print(f"[RL saved] {artifact} + {name}.json; steps={model.num_timesteps}; PPO_updates={model._n_updates}", flush=True)
     if publish and model.num_timesteps > 0 and model._n_updates > 0:
         try:
             from prairieking_training.export import export_actor
-            export_actor(model, output, document)
+            export_actor(model, output, document, normalization)
         except Exception as error:
             print(f"[RL export failed] {type(error).__name__}: {error}; PPO checkpoint is saved and resumable", flush=True)
 
@@ -324,9 +323,9 @@ class TrainingLogStream:
 def main(argv=None, *, write_log=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="real_game")
-    parser.add_argument("--resume", nargs="?", const="auto", default="auto",
+    parser.add_argument("--resume", nargs="?", const="latest", default="auto",
                         help="Use latest to recover an interrupted session, or pass a checkpoint path")
-    parser.add_argument("--timesteps", type=int, help="Retired: sessions now finish complete original episodes")
+    parser.add_argument("--timesteps", type=int, help="Override the cumulative target for policy transitions")
     args = parser.parse_args(argv)
     try:
         config, output = load_config(args.config)
@@ -353,292 +352,257 @@ def main(argv=None, *, write_log=False):
             return 1
 
 
+def probe_engines(config):
+    from prairieking_training.env import OriginalConnection
+
+    engines = []
+    for port in config["environment"]["ports"]:
+        connection = OriginalConnection(port, config["environment"]["timeout"])
+        try:
+            engines.append({key: connection.hello[key]
+                            for key in ("instance", "pid", "game_sha256", "game_version")})
+        finally:
+            connection.close()
+    if (len({e["instance"] for e in engines}) != config["n_envs"]
+            or len({(e["game_sha256"], e["game_version"]) for e in engines}) != 1):
+        raise ValueError("Workers need distinct original-game processes with identical game versions and hashes")
+    return engines
+
+
+def make_vector(config, engines, guard):
+    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+    from prairieking_training.env import OriginalGameEnv
+
+    single = config["n_envs"] == 1
+    factories = [partial(OriginalGameEnv, config["environment"], config["rewards"], index,
+                         check_resources=guard.check if single else None, gamma=config["gamma"],
+                         expected_engine=engine)
+                 for index, engine in enumerate(engines)]
+    if single:
+        return DummyVecEnv(factories)
+    prepend_worker_pythonpath()
+    return SubprocVecEnv(factories, start_method="spawn")
+
+
 def run_training(args, config, output, parser):
+    target = config["total_timesteps"] if args.timesteps is None else args.timesteps
+    if not MIN_TIMESTEPS <= target <= MAX_TIMESTEPS:
+        parser.error(f"--timesteps must be between {MIN_TIMESTEPS} and {MAX_TIMESTEPS}")
     try:
-        if args.timesteps is not None:
-            raise ValueError("Clear --timesteps; configure session_episodes instead. A live original game is never cut by a step budget")
-        args.resume = resolve_resume(output, args.resume)
+        resume = resolve_resume(output, args.resume)
     except (ValueError, KeyError) as error:
         parser.error(str(error))
+
     os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = str(config["torch_threads"])
     import torch
     from stable_baselines3 import PPO
     from stable_baselines3.common.callbacks import BaseCallback
     from stable_baselines3.common.logger import configure
-    from stable_baselines3.common.vec_env import DummyVecEnv
-    from prairieking.state import CombatPreference
-    from prairieking_training.env import NavigationStalled, OriginalConnection, OriginalGameEnv
-    torch.set_num_threads(config["torch_threads"])
+    from prairieking.state import TacticalAction
+    from prairieking_training.env import NavigationStalled
     from prairieking_training.memory import MemoryGuard
+    from prairieking_training.normalization import make_normalizer, read_stats, set_stats, snapshot
+
+    torch.set_num_threads(config["torch_threads"])
     guard = MemoryGuard(config)
     try:
         guard.check(force=True)
-    except MemoryError as error:
-        print("[RL not started] " + str(error), flush=True)
+        engines = probe_engines(config)
+        config["engine"] = {key: engines[0][key] for key in ("game_sha256", "game_version")}
+        resumed = read_bundle(resume, config) if resume else None
+        stats = read_stats(resume, resumed) if resumed else None
+    except (OSError, ValueError, RuntimeError, KeyError, MemoryError) as error:
+        print(f"[RL not started] {error}; check the original game ports and checkpoint", flush=True)
         return 2
     print("[RL memory] " + guard.describe(), flush=True)
-    engines = []
-    for port in config["environment"]["ports"]:
-        try:
-            connection = OriginalConnection(port, config["environment"]["timeout"])
-            engines.append(connection.hello)
-            connection.close()
-        except (OSError, ValueError, RuntimeError) as error:
-            print(f"[RL not started] Original adapter port {port}: {error}. "
-                  "Start pk_train_start in PKTraining, then your SSH tunnel if needed. No simulated fallback.", flush=True)
-            return 2
-    identities = {(e["instance"], e["pid"]) for e in engines}
-    if len(identities) != config["n_envs"] or len({e["game_sha256"] for e in engines}) != 1:
-        raise ValueError("Workers must be different original-game processes using the same game version")
-    config["engine"] = {"game_sha256": engines[0]["game_sha256"], "game_version": engines[0]["game_version"]}
-    try:
-        resumed = read_bundle(args.resume, config) if args.resume else None
-    except (ValueError, OSError, KeyError) as error:
-        print("[RL not started] " + str(error), flush=True)
-        return 2
-    episode_limit = config["session_episodes"]
-    episode_target = episode_limit or "continuous"
-    print(f"[RL task] ORIGINAL GAME; envs=1; complete_episodes={episode_target}; output={output}", flush=True)
-    print(f"[RL adapter] version={engines[0].get('adapter_version')}; input=native-buttons-v1; "
-          "movement, shot, damage and stage receipts appear below; no Windows SendInput is used for training.", flush=True)
-    if resumed:
-        print(f"[RL startup] resume {args.resume}", flush=True)
-    else:
-        print("[RL startup] No evaluation-selected model; start PPO near the balanced rules", flush=True)
-    print("[RL controllers] rules own all native actions; PPO chooses BALANCED, AIM or LOOT in safe combat", flush=True)
-    print("[RL] Original engine owns movement, enemies, pickups, item effects, shops, deaths and all stages. "
-          "Each episode pauses for its PPO update and checkpoint before any restart. "
-          "Both game over and pre-final-boss goals are accepted before the next round. "
-          "Independent evaluation uses evaluate.py separately.", flush=True)
+
+    start_steps = resumed["num_timesteps"] if resumed else 0
+    rollout_size = config["n_steps"] * config["n_envs"]
+    if start_steps >= target:
+        print(f"[RL complete] checkpoint already at {start_steps} steps; target={target}", flush=True)
+        return 0
+    stop_steps = start_steps + ((target - start_steps + rollout_size - 1) // rollout_size) * rollout_size
+    output.mkdir(parents=True, exist_ok=True)
+    schedule = linear_schedule(config["learning_rate"], config["learning_rate_end"])
+    run_dir = output / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    seed = random.Random(f"{config['seed']}:{run_dir.name}").randrange(2**31)
+    print(f"[RL task] original game; envs={config['n_envs']}; rollout={rollout_size}; "
+          f"start={start_steps}; target={target}; complete_rollout_target={stop_steps}; seed={seed}", flush=True)
 
     class Progress(BaseCallback):
         def __init__(self):
             super().__init__()
-            self.last_log = 0
-            self.stopped = False
-            self.completed_episodes = 0
-            self.real_steps = self.padding_steps = 0
-            self.totals = dict.fromkeys(("kills", "life_lost", "damage_dealt", "stage_cleared", "coin_value",
-                                        "items_picked", "items_used", "victory", "game_over", "pre_final_boss"), 0)
+            self.completed_episodes = self.retries = 0
+            self.steps, self.updates = model.num_timesteps, model._n_updates
+            self.stats = snapshot(normalizer)
+            self.updating = False
+            self.next_save = (self.steps // config["save_freq"] + 1) * config["save_freq"]
+            self.last_saved = None
+            self.rollout_started = time.perf_counter()
             self.last_input_log = 0.0
-            self.input_totals = {key: 0 for key in ("input_ticks", "move_ticks", "aim_ticks", "moved_ticks", "shots_observed")}
-            self.last_episode = None
-            self.update_in_progress = False
-            self.padding_accounted = True
+
+        def save(self, archive=False):
+            if self.steps <= start_steps:
+                return
+            if self.last_saved != self.steps:
+                save_model(model, output, "latest", config, normalization=self.stats)
+                self.last_saved = self.steps
+            if archive:
+                path = run_dir / f"step_{self.steps:06d}.zip"
+                if not path.is_file():
+                    copy_checkpoint(output / "latest.zip", path)
+                    print(f"[RL archived] {path}", flush=True)
+
+        def commit_update(self):
+            if not self.updating:
+                return
+            if model.num_timesteps - self.steps != rollout_size or model._n_updates <= self.updates:
+                raise RuntimeError("PPO update did not consume a complete rollout")
+            self.stats = snapshot(normalizer)
+            self.steps, self.updates = model.num_timesteps, model._n_updates
+            self.updating = False
+            throughput = rollout_size / max(1e-9, time.perf_counter() - self.rollout_started)
+            diagnostics = {key: round(float(value), 6) for key, value in training_logger.name_to_value.items()
+                           if key in ("train/approx_kl", "train/clip_fraction", "train/learning_rate",
+                                      "train/entropy_loss", "train/explained_variance")}
+            print(f"[RL update] steps={self.steps}; steps_per_second={throughput:.1f}; "
+                  f"PPO_updates={self.updates}; episodes={self.completed_episodes}; "
+                  f"diagnostics={diagnostics}; {guard.describe()}", flush=True)
+            periodic = self.steps >= self.next_save
+            if periodic or self.last_saved is None:
+                self.save(archive=periodic)
+            if periodic:
+                self.next_save = (self.steps // config["save_freq"] + 1) * config["save_freq"]
 
         def _on_rollout_start(self):
-            self.real_steps = self.padding_steps = 0
-            self.boundary_reached = False
-            self.padding_accounted = False
+            # SB3 calls this hook after training the previous complete buffer.
+            self.commit_update()
+            self.rollout_started = time.perf_counter()
+            guard.check()
 
         def _on_step(self):
-            infos = self.locals.get("infos", ())
-            if infos and infos[0].get("session_padding"):
-                self.padding_steps += 1
-                return True
-            self.real_steps += 1
-            latest_input = None
-            for info in infos:
-                for key in self.totals:
-                    self.totals[key] += info.get(key, 0)
-                if "input" in info:
-                    latest_input = info["input"]
-                    for key in self.input_totals:
-                        self.input_totals[key] += latest_input[key]
-                if info.get("navigation_steps"):
-                    print(f"[RL navigation] existing exit/transition controller: {info['navigation_steps']} native requests; "
-                          "actual time and events included in reward", flush=True)
-                if "episode" in info:
-                    self.completed_episodes += 1
-                    self.last_episode = info["episode"]
-                    self.boundary_reached = True
-                    print(f"[RL episode] completed={self.completed_episodes}/{episode_target}; "
-                          f"end={info['terminal_reason']}; episode={info['episode']}", flush=True)
-            if latest_input is not None and time.monotonic() - self.last_input_log >= 5:
-                print(f"[RL input] steps={self.num_timesteps}; preference={info['preference']}; "
-                      f"rule={info['rule_reason']}; action={latest_input['action']}; "
-                      f"native_ticks={latest_input['input_ticks']}; "
-                      f"position={latest_input['before']} -> {latest_input['after']}; "
-                      f"run={self.input_totals}", flush=True)
-                self.last_input_log = time.monotonic()
-            try:
-                guard.check()
-            except MemoryError as error:
-                print("[RL stopped] " + str(error), flush=True)
-                self.stopped = True
-                return False
+            now = time.monotonic()
+            log_inputs = now - self.last_input_log >= 5
+            for worker, info in enumerate(self.locals["infos"]):
+                receipt = info.get("input")
+                if log_inputs and receipt is not None:
+                    print(f"[RL input] worker={worker}; steps={self.num_timesteps}; tactic={info['tactic']}; "
+                          f"action={receipt['action']}; native_ticks={receipt['input_ticks']}; "
+                          f"position={receipt['before']} -> {receipt['after']}; "
+                          f"shots_observed={receipt['shots_observed']}; rule={info['rule_reason']}", flush=True)
+                if "episode" not in info:
+                    continue
+                metrics = info["episode"]
+                if metrics["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or metrics["victory"]:
+                    raise RuntimeError("Unexpected original-game terminal outcome")
+                self.completed_episodes += 1
+                self.retries = 0
+                progress = episode_progress(metrics)
+                record_episode(output, {"run": run_dir.name, "worker": worker, "seed": seed,
+                    "episode": self.completed_episodes, "sampled_at_step": self.num_timesteps,
+                    "progress": progress, "metrics": metrics})
+                print(f"[RL episode] episode={self.completed_episodes}; worker={worker}; "
+                      f"step={self.num_timesteps}; progress={progress}; metrics={metrics}", flush=True)
+            if log_inputs:
+                self.last_input_log = now
+            guard.check()
             return True
 
         def _on_rollout_end(self):
-            if self.boundary_reached:
-                self.padding_steps = trim_terminal_padding(self.model.rollout_buffer, self.real_steps)
-            self.update_in_progress = True
-            if time.monotonic() - self.last_log >= 5:
-                print(f"[RL original] steps={self.num_timesteps - self.padding_steps}; {self.totals}; {guard.describe()}", flush=True)
-                self.last_log = time.monotonic()
+            # No checkpoint may replace the last good pair while PPO mutates parameters.
+            self.updating = True
 
-    vector = model = None
-    callback = None
-    model_ready = False
-    status = "finished"
-    last_saved = None
-    episode_report = None if resumed is None else resumed.get("training_episode")
-    run_dir = Path("runs") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    session_seed = random.Random(f"{config['seed']}:{run_dir.name}").randrange(2**31)
-    print(f"[RL seed] {session_seed}", flush=True)
+        def discard_rollout(self):
+            model.num_timesteps = self.steps
+            model._last_obs = None
+            set_stats(normalizer, self.stats)
 
-    def checkpoint():
-        nonlocal last_saved
-        save_model(model, output, "latest", config, training_episode=episode_report)
-        last_saved = (model.num_timesteps, model._n_updates)
-
+    raw_vector = normalizer = model = callback = None
+    status = "failed"
     try:
-        factories = [partial(OriginalGameEnv, config["environment"], config["rewards"], index,
-                             check_resources=guard.check)
-                     for index in range(config["n_envs"])]
-        vector = DummyVecEnv(factories)
-        # DummyVecEnv auto-resets inside step(). Park EVERY terminal there;
-        # release it only after the corresponding optimizer/checkpoint succeeds.
-        vector.env_method("set_episode_limit", 1)
-        model = PPO.load(str(args.resume), env=vector, device="cpu") if resumed else PPO(
-            "MlpPolicy", vector, n_steps=config["n_steps"], batch_size=config["batch_size"],
-            n_epochs=config["n_epochs"], learning_rate=config["learning_rate"], gamma=config["gamma"],
-            ent_coef=config["ent_coef"], policy_kwargs={"net_arch": config["net_arch"]},
-            seed=session_seed, device="cpu", verbose=0)
+        raw_vector = make_vector(config, engines, guard)
+        guard.check(force=True)
+        normalizer = make_normalizer(raw_vector, config["gamma"], stats)
         if resumed:
-            model.set_random_seed(session_seed)
-            start_archive = output / run_dir / "start.zip"
-            copy_checkpoint(args.resume, start_archive)
-            print(f"[RL starting checkpoint] {start_archive}", flush=True)
-            last_saved = (model.num_timesteps, model._n_updates)
+            model = load_verified_model(resume, resumed, env=normalizer, learning_rate=schedule)
+            if model.num_timesteps != start_steps or model._n_updates != resumed["ppo_updates"]:
+                raise ValueError("Resumed PPO counters differ from the manifest")
+            model.set_random_seed(seed)
+            copy_checkpoint(resume, run_dir / "start.zip")
         else:
-            # Start near the existing rule behavior while exploring the two preferences.
+            model = PPO("MlpPolicy", normalizer, n_steps=config["n_steps"], batch_size=config["batch_size"],
+                        n_epochs=config["n_epochs"], learning_rate=schedule, gamma=config["gamma"],
+                        gae_lambda=config["gae_lambda"], ent_coef=config["ent_coef"],
+                        policy_kwargs={"net_arch": config["net_arch"]}, seed=seed, device="cpu", verbose=0)
             with torch.no_grad():
-                model.policy.action_net.bias[CombatPreference.BALANCED] = 2.0
-        model_ready = resumed is not None
+                bias = model.policy.action_net.bias
+                bias[TacticalAction.BALANCED] = 2.5
+                for tactic in TacticalAction:
+                    if tactic.use_now:
+                        bias[tactic] = -1.5
         training_logger = configure(str(output), format_strings=[])
         model.set_logger(training_logger)
         callback = Progress()
-        next_save = (model.num_timesteps // config["save_freq"] + 1) * config["save_freq"]
-        first_update_saved = False
-        episode_start_updates = model._n_updates
-        episode_start_fingerprint = parameter_fingerprint(model)
-        navigation_retries = 0
-        while True:
-            rollout_started = time.perf_counter()
+        while model.num_timesteps < stop_steps:
             try:
-                model.learn(config["n_steps"], callback=callback, reset_num_timesteps=False, progress_bar=False)
+                model.learn(stop_steps - model.num_timesteps, callback=callback,
+                            reset_num_timesteps=False, progress_bar=False)
             except NavigationStalled as error:
-                if navigation_retries >= MAX_NAVIGATION_RETRIES:
+                if config["n_envs"] != 1 or callback.updating or callback.retries >= MAX_NAVIGATION_RETRIES:
                     raise
-                if model_ready:
-                    checkpoint()
-                navigation_retries += 1
-                # SB3 performs a real reset on its next learn and discards the
-                # interrupted rollout. The environment reuses the same slot.
-                model._last_obs = None
-                episode_start_updates = model._n_updates
-                episode_start_fingerprint = parameter_fingerprint(model)
-                print(f"[RL recover] {error}; retry={navigation_retries}/{MAX_NAVIGATION_RETRIES}; "
-                      f"accepted={callback.completed_episodes}/{episode_target}", flush=True)
-                continue
-            # PPO optimized only real rows. Remove parked accounting after learn
-            # returns, so its internal rollout loop still finishes exactly once.
-            model.num_timesteps -= callback.padding_steps
-            callback.padding_accounted = True
-            model_ready |= callback.update_in_progress
-            callback.update_in_progress = False
-            # Terminal trimming changes the logical size. Restore capacity for
-            # the next collect_rollouts.reset(), which allocates bounded arrays.
-            model.rollout_buffer.buffer_size = config["n_steps"]
-            diagnostics = {}
-            for name in ("entropy_loss", "approx_kl", "clip_fraction"):
-                value = training_logger.name_to_value.get(f"train/{name}")
-                if value is not None:
-                    diagnostics[name] = round(float(value), 6)
-            throughput = callback.real_steps / max(1e-9, time.perf_counter() - rollout_started)
-            print(f"[RL update] steps={model.num_timesteps}; steps_per_second={throughput:.1f}; PPO_updates={model._n_updates}; "
-                  f"completed={callback.completed_episodes}/{episode_target}; diagnostics={diagnostics}", flush=True)
-            if callback.boundary_reached and not callback.stopped:
-                previous_episode = episode_report
-                archive = run_dir / f"episode_{callback.completed_episodes:02d}.zip"
-                episode_report = {"source": "original-ppo-training", "completed_in_session": callback.completed_episodes,
-                                  "session_seed": session_seed,
-                                  "num_timesteps": model.num_timesteps, "ppo_updates": model._n_updates,
-                                  "updates_this_episode": model._n_updates - episode_start_updates,
-                                  "parameters_changed": parameter_fingerprint(model) != episode_start_fingerprint,
-                                  "progress": episode_progress(callback.last_episode),
-                                  "checkpoint": archive.as_posix(),
-                                  "metrics": callback.last_episode}
-                if previous_episode is not None:
-                    episode_report["training_comparison"] = compare_training_episodes(previous_episode, episode_report)
-            if model_ready and (not first_update_saved or callback.boundary_reached or model.num_timesteps >= next_save):
-                checkpoint()
-                first_update_saved = True
-                next_save = (model.num_timesteps // config["save_freq"] + 1) * config["save_freq"]
-            if callback.stopped:
-                status = "memory_limit"
-                break
-            if callback.boundary_reached:
-                accepted = accept_episode(output / "latest.zip", config, model)
-                record_episode(output, accepted)
-                if "training_comparison" in accepted:
-                    print(f"[RL compare/training] {accepted['training_comparison']}; different training rounds", flush=True)
-                progress = accepted["progress"]
-                print(f"[RL accepted] episode={callback.completed_episodes}; "
-                      f"stage={progress['reached_stages']}/{progress['total_stages']}; "
-                      f"end={accepted['metrics']['terminal_reason']}; "
-                      f"updates={accepted['updates_this_episode']}; reload=OK; sha256=OK; "
-                      f"parameters_changed=True; progress={progress}; metrics={accepted['metrics']}", flush=True)
-                if episode_limit and callback.completed_episodes >= episode_limit:
-                    break
-                navigation_retries = 0
-                episode_start_updates = model._n_updates
-                episode_start_fingerprint = parameter_fingerprint(model)
-                vector.env_method("allow_next_episode")
-                model._last_obs = None  # Next learn resets only the now-released game.
-                print(f"[RL retry] {accepted['metrics']['terminal_reason']} accepted and saved; "
-                      "next episode uses the updated PPO weights", flush=True)
+                callback.retries += 1
+                callback.discard_rollout()
+                callback.save()
+                print(f"[RL recover] {error}; retry={callback.retries}/{MAX_NAVIGATION_RETRIES}", flush=True)
+            else:
+                callback.commit_update()
+        status = "finished"
     except KeyboardInterrupt:
         status = "stopped"
-        print("[RL stopped] User requested stop; an unfinished episode is not accepted", flush=True)
+        print("[RL stopped] User requested stop", flush=True)
     except MemoryError as error:
-        status = type(error).__name__
-        print(f"[RL stopped] {status}: {error}", flush=True)
-    except Exception:
-        status = "failed"
-        raise
+        status = "memory_limit"
+        print(f"[RL stopped] {error}", flush=True)
+    except (EOFError, BrokenPipeError) as error:
+        raise RuntimeError("An original-game training worker disconnected; check its traceback and endpoint") from error
     finally:
-        # Persist weights before closing the adapter: close failures must not
-        # prevent a checkpoint. Never publish a half-finished optimizer update.
         try:
-            if callback is not None and not callback.padding_accounted:
-                model.num_timesteps -= callback.padding_steps
-                callback.padding_accounted = True
-            if model is not None and model_ready:
-                if callback is not None and callback.update_in_progress:
-                    print("[RL preserved] optimizer interrupted; keep the last complete checkpoint", flush=True)
-                elif last_saved != (model.num_timesteps, model._n_updates):
-                    checkpoint()
+            if callback is not None:
+                if callback.updating:
+                    print("[RL preserved] PPO update interrupted; keeping the last complete checkpoint", flush=True)
+                else:
+                    callback.discard_rollout()
+                    callback.save(archive=True)
         except Exception as error:
-            status = "checkpoint_failed"
-            print(f"[RL save failed] {type(error).__name__}: {error}; preserve existing checkpoint/recovery files", flush=True)
+            if status != "failed":
+                status = "checkpoint_failed"
+            print(f"[RL save failed] {error}", flush=True)
         finally:
-            if vector is not None:
+            if raw_vector is not None:
                 try:
-                    vector.close()
-                except Exception as error:
+                    if config["n_envs"] > 1 and (raw_vector.waiting or status != "finished"):
+                        # A broken step can leave replies partly drained. Stop only our Python workers.
+                        for process in raw_vector.processes:
+                            if process.is_alive():
+                                process.terminate()
+                        for process, remote in zip(raw_vector.processes, raw_vector.remotes):
+                            process.join(timeout=5)
+                            remote.close()
+                    else:
+                        (normalizer if normalizer is not None else raw_vector).close()
+                except (OSError, EOFError) as error:
                     if status == "finished":
                         status = "close_failed"
-                    print(f"[RL close failed] {type(error).__name__}: {error}; checkpoint was handled first", flush=True)
-        if (status == "finished" and episode_limit and callback is not None
-                and callback.completed_episodes == episode_limit):
-            print(f"[RL complete] accepted={callback.completed_episodes}/{episode_target}", flush=True)
-        print(f"[RL] {status}; steps={0 if model is None else model.num_timesteps}; ORIGINAL GAME ONLY", flush=True)
+                    print(f"[RL close failed] {error}", flush=True)
+        steps = callback.steps if callback is not None else start_steps
+        print(f"[RL] {status}; steps={steps}; ORIGINAL GAME ONLY", flush=True)
+    if status == "finished":
+        print(f"[RL complete] steps={steps}; episodes={callback.completed_episodes}; target={target}", flush=True)
     return 0 if status in ("finished", "stopped") else 2
 
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(PROJECT / "src"))
+    prepend_worker_pythonpath()
     raise SystemExit(main(write_log=True))

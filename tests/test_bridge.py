@@ -66,22 +66,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(snapshot.state.captured_at, 99.99)
         self.assertIs(RulePolicy().choose(snapshot.state).aim, Direction.RIGHT)
 
-    def test_actor_extension_reads_own_bullet_motion_without_filling_legacy_gaps(self):
-        legacy = self.decode(packet())
-        self.assertIsNone(legacy.state.own_bullets)
-        self.assertIsNone(legacy.state.battle_elapsed)
+    def test_enemy_track_preserves_original_enemy_type(self):
         value = packet()
-        value["policy_state"] = {"battle_elapsed_seconds": 2.5, "loot_phase": False,
-            "own_bullets": [{"id": 91, "x": 110, "y": 100,
-                             "motion_x_per_tick": 8, "motion_y_per_tick": 0}]}
+        value["enemies"][0]["kind"] = 6
         state = self.decode(value).state
-        self.assertEqual(state.battle_elapsed, 2.5)
-        self.assertEqual(len(state.own_bullets), 1)
-        self.assertEqual(state.own_bullets[0].vx, 480)
-        self.assertEqual(state.own_bullets[0].box.width, 12)
-        value["policy_state"]["loot_phase"] = "false"
-        with self.assertRaises(ValueError):
-            self.decode(value)
+        self.assertEqual(state.enemies[0].native_kind, 6)
 
     def test_owner_clock_order_and_schema_are_enforced(self):
         for change in ({"pid": 43}, {"stamp": 1002000}, {"stamp": 1},

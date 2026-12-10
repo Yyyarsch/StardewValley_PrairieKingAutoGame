@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from prairieking.ballistics import Shot, overlap_time, solutions
 from prairieking.navigation import exit_action, firing_destination
 from prairieking.policy import RulePolicy
-from prairieking.state import Box, Combat, CombatPreference, Direction, GameState, Scene, Track
+from prairieking.state import Box, Combat, TacticalAction, Direction, GameState, Scene, Track
 
 
 class ShootingTests(unittest.TestCase):
@@ -64,15 +64,11 @@ class ShootingTests(unittest.TestCase):
         self.assertIsNot(action.move, Direction.STOP)
         self.assertIn("route around blockers", action.reason)
 
-    def test_combat_preferences_leave_dodging_and_blocked_shot_routing_to_rules(self):
-        blocked = self.blocked_state()
-        threat = Track(1, "enemy", Box(139, 348, 24, 24), 1)
-        approaching = replace(blocked, enemies=(threat,), obstacles=(), shot_obstacles=())
-        for state in (blocked, approaching):
-            baseline = RulePolicy().choose(state, age=0)
-            for preference in CombatPreference:
-                with self.subTest(preference=preference, scene=state.enemies[0].box):
-                    self.assertEqual(RulePolicy().choose(state, age=0, preference=preference), baseline)
+    def test_forced_firing_route_keeps_same_native_input_for_every_tactic(self):
+        decision = RulePolicy().plan(self.blocked_state(), age=0)
+        self.assertIn("route around blockers", decision.actions[0].reason)
+        self.assertFalse(decision.rl_effective)
+        self.assertTrue(all(decision.action_for(tactic) == decision.actions[0] for tactic in TacticalAction))
 
     def test_sealed_wall_never_produces_a_firing_route(self):
         state = self.blocked_state()
@@ -179,7 +175,7 @@ class ShootingTests(unittest.TestCase):
         wall = Box(240, 336, 48, 48)
         target = Track(6, "enemy", Box(120, 576, 48, 48), 1, health=1)
         goal = (168, 600)
-        for preference in CombatPreference:
+        for tactic in TacticalAction:
             policy = RulePolicy()
             policy.run_key = ()
             policy.target_id = policy.firing_target = target.identifier
@@ -189,7 +185,7 @@ class ShootingTests(unittest.TestCase):
             for sprite_x, sprite_y, expected in ((287.75, 374.5, Direction.DOWN),
                                                (299, 374.5, Direction.DOWN),
                                                (287.75, 385.75, Direction.LEFT)):
-                with self.subTest(preference=preference, position=(sprite_x, sprite_y)):
+                with self.subTest(tactic=tactic, position=(sprite_x, sprite_y)):
                     state = replace(base, run_key=(), enemies=(target,),
                                     player=Track(0, "player", Box(int(sprite_x) + 12, int(sprite_y) + 12, 24, 24), 1),
                                     obstacles=(wall,), shot_obstacles=(wall,),
@@ -197,11 +193,69 @@ class ShootingTests(unittest.TestCase):
                                                    sprite_y=sprite_y, move_speed=225))
                     shot = Shot(target, Direction.DOWN, False, 50, .5, -50)
                     with patch("prairieking.policy.solutions", return_value=(shot,)):
-                        action = policy.choose(state, age=0, command_seconds=.05, preference=preference)
+                        action = policy.choose(state, age=0, command_seconds=.05, tactic=tactic)
                     self.assertIs(action.move, expected)
                     self.assertIn("route around blockers", action.reason)
                     self.assertEqual(action.valid_for, .05)
                     self.assertEqual(policy.firing_goal, goal)
+
+    def test_firing_destination_skips_excluded_goal_and_finds_alternate_tile(self):
+        state = self.blocked_state()
+        target = state.enemies[0]
+        first = firing_destination(state, target)
+        self.assertIsNotNone(first)
+        second = firing_destination(state, target, excluded=(first,))
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second, first)
+
+    def test_stalled_and_overshooting_firing_route_blacklists_failed_goal(self):
+        base = self.blocked_state()
+        target = Track(6, "enemy", Box(528, 384, 48, 48), 1, health=5)
+        wall = Box(96, 424, 48, 48)
+        goal = (120.0, 408.0)
+        alternate = (168.0, 312.0)
+        # Stationary wall push (position=(55, 386.5) -> center (79, 410), waypoint=(79, 408))
+        # and 9px vertical overshoot (386.5 <-> 377.5) must both escape and blacklist.
+        for mode in ("stationary", "overshoot"):
+            with self.subTest(mode=mode):
+                policy = RulePolicy()
+                policy.run_key = base.run_key
+                policy.target_id = policy.firing_target = target.identifier
+                policy.firing_goal = goal
+                shot = Shot(target, Direction.RIGHT, False, 50, .5, -50)
+
+                def search(_state, _target, _age, *, excluded=()):
+                    return alternate if goal in excluded else goal
+
+                with patch("prairieking.policy.solutions", return_value=(shot,)), patch(
+                        "prairieking.policy.firing_destination", side_effect=search):
+                    action = None
+                    for index in range(12):
+                        py = 386.5 if mode == "stationary" else (386.5, 377.5)[index % 2]
+                        state = replace(base, captured_at=100 + index * .05, enemies=(target,),
+                                        obstacles=(wall,), shot_obstacles=(wall,),
+                                        player=Track(0, "player", Box(67, int(py + 12), 24, 24), 1),
+                                        combat=replace(base.combat, sprite_x=55, sprite_y=py, move_speed=180))
+                        action = policy.choose(state, age=0, command_seconds=.05)
+                        if index == 0:
+                            self.assertIs(action.move, Direction.UP)
+                            self.assertIn("waypoint=(79, 408)", action.reason)
+                    self.assertIn("oscillation recovery", action.reason)
+                    self.assertIn(goal, policy.blocked_firing_goals)
+                    self.assertIsNot(action.move, Direction.UP)
+                    # After finishing the 3 escape steps, routing must pick the alternate goal.
+                    px, py = 67, 398 if mode == "stationary" else 389
+                    for step in range(3):
+                        mx, my = action.move.value
+                        px += mx * 9
+                        py += my * 9
+                        state = replace(base, captured_at=101 + step * .05, enemies=(target,),
+                                        obstacles=(wall,), shot_obstacles=(wall,),
+                                        player=Track(0, "player", Box(px, py, 24, 24), 1),
+                                        combat=replace(base.combat, sprite_x=px - 12,
+                                                       sprite_y=py - 12, move_speed=180))
+                        action = policy.choose(state, age=0, command_seconds=.05)
+                    self.assertEqual(policy.firing_goal, alternate)
 
 
 class NavigationTests(unittest.TestCase):

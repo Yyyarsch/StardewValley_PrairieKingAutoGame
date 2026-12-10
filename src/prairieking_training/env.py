@@ -10,15 +10,16 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from prairieking.real_observation import DIRECTIONS, OBSERVATION_SIZE, bounded, encode_frame, stack_frames
+from prairieking.real_observation import BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, bounded, encode_observation, validate_native
 from prairieking.policy import RulePolicy
-from prairieking.state import Box, Combat, CombatPreference, Direction, GameState, Scene, Track
+from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_velocity
 
 STALL_REQUESTS = 1200
 EVENT_KEYS = frozenset({
     "life_lost", "kills", "damage_dealt", "stage_cleared", "coin_value", "items_picked", "items_used",
     "missed_coin_value", "missed_items", "kill_latency_sum", "seconds", "victory", "game_over", "pre_final_boss",
 })
+OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus")
 
 class RuleController:
     """Adapt actual native fields to the same rules used by the desktop."""
@@ -33,6 +34,7 @@ class RuleController:
         self.last_reason = "waiting for original state"
 
     def state(self, raw):
+        validate_native(raw)
         guide = raw.get("guidance")
         if type(guide) is not dict:
             raise ValueError("Missing original rule guidance")
@@ -41,8 +43,11 @@ class RuleController:
             raise ValueError("Unsupported original rule map")
         tile = width // 16
         now = raw["scalars"][12] / 1000
-        old = {} if self.previous is None else {t.identifier: t for t in self.previous.enemies}
-        dt = 0 if self.previous is None else now - self.previous.captured_at
+        phase = guide["phase"]
+        continuous = (phase == "battle" and self.previous is not None and self.previous.scene is Scene.BATTLE
+                      and self.previous.native["scalars"][2:4] == raw["scalars"][2:4])
+        old = {t.identifier: t for t in self.previous.enemies} if continuous else {}
+        dt = (raw["scalars"][12] - self.previous.native["scalars"][12]) / 1000 if continuous else 0
 
         def value(v):
             return bounded(v, -100000, 100000)
@@ -57,16 +62,10 @@ class RuleController:
         enemies = []
         for item in raw["enemies"]:
             w, h = item["width"], item["height"]
-            box = Box(item["x"] - w / 2, item["y"] - h / 2, w, h)
-            vx = vy = 0.0
-            prior = old.get(item["id"])
-            if prior is not None and 0 < dt <= .3:
-                vx, vy = (box.center[0] - prior.box.center[0]) / dt, (box.center[1] - prior.box.center[1]) / dt
-                if math.hypot(vx, vy) > tile * 12:
-                    vx = vy = 0.0
-                elif prior.vx or prior.vy:
-                    vx, vy = .5 * (vx + prior.vx), .5 * (vy + prior.vy)
-            enemies.append(Track(item["id"], "enemy", box, 1, vx, vy, item["health"]))
+            # Native Rectangle.Center uses integer division for odd widths.
+            box = Box(item["x"] - w // 2, item["y"] - h // 2, w, h)
+            vx, vy = tracked_velocity(box, old.get(item["id"]), dt, tile)
+            enemies.append(Track(item["id"], "enemy", box, 1, vx, vy, item["health"], item["kind"]))
         bullets = tuple(Track(b["id"], "bullet", Box(b["x"], b["y"], max(2, tile / 6), max(2, tile / 6)),
                               1, b["dx"] * 60, b["dy"] * 60) for b in raw["enemy_bullets"])
         coins = tuple(Track(p["id"], "coin", Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile), 1)
@@ -88,12 +87,15 @@ class RuleController:
             bounded(profile["shot_interval_ms"], 20, 10000) / 1000,
             bounded(profile["damage"], 1, 10000), bounded(profile["move_speed"], 0, tile * 30),
             bounded(profile["diagonal_speed"], 0, tile * 30), tuple(patterns))
-        phase = guide["phase"]
-        scene = Scene.EXIT if phase in ("exit", "reward") else Scene.BATTLE if phase == "battle" else Scene.BLOCKED
+        if phase not in ("battle", "exit", "reward", "shop", "transition", "respawn", "menu",
+                         "victory", "game_over", "exited"):
+            raise ValueError("Invalid rule guidance phase")
+        scene = Scene.BATTLE if phase == "battle" else Scene.BLOCKED
         destination, exit_direction = None, Direction.STOP
         obstacles = cells("blocked")
-        if scene is Scene.EXIT:
-            target = guide["exit"]
+        target = guide["exit"]
+        if phase in ("exit", "reward", "shop") and target is not None:
+            scene = Scene.EXIT
             destination = value(target["x"]), value(target["y"])
             exit_direction = Direction((target["dx"], target["dy"]))
             transit = guide["transit_obstacles"]
@@ -106,13 +108,15 @@ class RuleController:
         self.previous = result
         return result
 
-    def choose(self, raw, preference=CombatPreference.BALANCED):
-        state = self.state(raw)
+    def plan(self, state):
         # The game is paused between RPCs: prediction uses native game time,
         # not SSH latency or the cloud host's wall clock.
-        action = self.policy.choose(state, age=0.0, command_seconds=self.command_seconds, preference=preference)
+        return self.policy.plan(state, age=0.0, command_seconds=self.command_seconds)
+
+    def choose(self, decision, tactic=TacticalAction.BALANCED):
+        action = decision.action_for(tactic)
         self.last_reason = action.reason
-        return np.array([DIRECTIONS.index(action.move), DIRECTIONS.index(action.aim), int(action.use_item)], dtype=np.int64), state
+        return [DIRECTIONS.index(action.move), DIRECTIONS.index(action.aim), int(action.use_item)]
 
 
 class OriginalConnection:
@@ -245,21 +249,24 @@ class NavigationStalled(RuntimeError):
 class OriginalGameEnv(gym.Env):
     metadata = {"render_modes": []}  # Original game owns its actual window/graphics.
 
-    def __init__(self, settings, weights, index=0, check_resources=None):
+    def __init__(self, settings, weights, index=0, check_resources=None, *, gamma=.998, baseline=False,
+                 expected_engine=None):
         super().__init__()
-        self.settings, self.weights = settings, weights
+        self.settings, self.weights, self.gamma = settings, weights, gamma
+        self.baseline = baseline
         self.check_resources = check_resources
         self.connection = OriginalConnection(settings["ports"][index], settings["timeout"])
+        if expected_engine is not None and any(self.connection.hello.get(key) != value
+                                                for key, value in expected_engine.items()):
+            self.connection.close()
+            raise ConnectionError("Original adapter changed after the worker preflight")
         self.sequence = -1
         self.finished = True
-        self.episode_limit = None
-        self.episodes_started = 0
-        self.parked = False
         self.navigation_stalled = False
-        self.battle_progress = None
+        self.progress = None
         self.levels = set()
         self.progression = RuleController(settings["action_repeat"] / 60)
-        self.action_space = spaces.Discrete(len(CombatPreference))
+        self.action_space = spaces.Discrete(len(TacticalAction))
         self.observation_space = spaces.Box(-1, 1, shape=(OBSERVATION_SIZE,), dtype=np.float32)
 
     def read(self, packet):
@@ -269,62 +276,52 @@ class OriginalGameEnv(gym.Env):
                 or type(packet.get("terminated")) is not bool):
             raise ValueError("Original-game identity, ordering or terminal state mismatch")
         self.sequence = packet["sequence"]
-        frame = encode_frame(packet["state"])
-        if type(packet["state"].get("guidance")) is not dict:
-            raise ValueError("Original rule profile is missing")
         self.raw = packet["state"]
-        self.levels.add((int(self.raw["scalars"][2]), int(self.raw["scalars"][3])))
+        self.state = self.progression.state(self.raw)
+        self.decision = None if packet["terminated"] else self.progression.plan(self.state)
+        self.levels.add(tuple(int(v) for v in self.raw["scalars"][2:4]))
         if len(self.levels) > 256:
             raise ValueError("Original level history exceeds its bound")
-        return frame
+
+    def _observation(self):
+        context = self.decision.context if self.decision is not None else TacticalContext()
+        return encode_observation(self.state, context)
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         if options:
             raise ValueError("Real resets always start a new original game")
-        if (not self.navigation_stalled and self.episode_limit is not None
-                and self.episodes_started >= self.episode_limit):
-            if not self.finished:
-                raise RuntimeError("Cannot reset a live game to end the training session")
-            self.parked = True
-            return stack_frames(self.frame), {"session_padding": True}
         self.levels = set()
         self.room_key = None
         self.room_elapsed_seconds = 0.0
         self.last_shop_reason = None
+        self.last_navigation_log = time.monotonic()
         internal_seed = int(self.np_random.integers(0, 2**31))
         packet = self.connection.request({"op": "reset", "seed": internal_seed})
         validate_events(packet.get("events"))
-        self.frame = self.read(packet)
         self.progression.reset()
-        if not self.navigation_stalled:
-            self.episodes_started += 1
+        self.read(packet)
         self.navigation_stalled = False
-        self.battle_progress = None
-        self.steps, self.finished, self.total_reward = 0, False, 0.0
+        self.progress = NavigationProgress(self.raw)
+        self.steps, self.finished, self.policy_return = 0, False, 0.0
         self.episode_events = dict.fromkeys(EVENT_KEYS, 0)
-        self.episode_reward_terms = dict.fromkeys(self.weights, 0.0)
-        return stack_frames(self.frame), {"origin": "stardew-original", "scenario_seed": internal_seed}
-
-    def set_episode_limit(self, episodes):
-        if self.episodes_started or type(episodes) is not int or not 1 <= episodes <= 20:
-            raise ValueError("Configure session episode count before its first reset")
-        self.episode_limit = episodes
-
-    def allow_next_episode(self):
-        """Release the terminal pause only after the trainer saved its update."""
-        if not self.finished or not self.parked or self.episode_limit != self.episodes_started:
-            raise RuntimeError("Save the completed episode before requesting its next reset")
-        self.episode_limit += 1
-        self.parked = False
+        self.episode_reward_terms = dict.fromkeys((*self.weights, "danger_shaping"), 0.0)
+        packet, _ = self._advance_rules(packet)
+        if packet["terminated"]:
+            self._raise_stall(self.progress, self.state.player.box.center,
+                              "episode ended before any effective tactical decision")
+        return self._observation(), {"origin": "stardew-original", "scenario_seed": internal_seed}
 
     def time_cost_units(self, before, seconds):
         """Integrate a bounded increasing per-room cost in native game time."""
         key = tuple(before["scalars"][2:4])
         if getattr(self, "room_key", None) != key:
             self.room_key, self.room_elapsed_seconds = key, 0.0
-        if before["guidance"]["phase"] not in ("battle", "exit", "reward"):
-            return 0.0  # Waiting for a forced animation cannot speed up a room.
+        phase = before["guidance"]["phase"]
+        wave, wave_timer = before["scalars"][3:5]
+        if phase not in ("battle", "exit", "reward") or (
+                phase == "battle" and wave not in BOSS_WAVES and wave_timer > 0):
+            return 0.0
         scale = self.settings["time_cost_scale_seconds"]
         maximum = self.settings["time_cost_max_multiplier"]
         cap = scale * (maximum - 1)
@@ -344,108 +341,131 @@ class OriginalGameEnv(gym.Env):
             f"phase={self.raw['guidance']['phase']}; level={self.raw['scalars'][2:4]}; "
             f"position={position}; reason={reason}")
 
-    def _step_original(self, action):
-        ticks = self.settings["action_repeat"]
-        packet = self.connection.request({"op": "step", "action": action.tolist(), "ticks": ticks})
-        validate_events(packet.get("events"))
-        frame = self.read(packet)
-        return packet, frame, input_receipt(packet, action, ticks)
-
-    def step(self, preference):
-        if self.parked:
-            # Finish the PPO buffer without advancing/resetting the native game.
-            # These rows are removed from the buffer before optimization.
-            return stack_frames(self.frame), 0.0, True, False, {"session_padding": True}
-        if self.finished or self.navigation_stalled:
-            raise RuntimeError("Original episode ended; reset is required")
-        if isinstance(preference, bool) or not isinstance(preference, (int, np.integer)):
-            raise ValueError("Expected a rule preference index")
-        preference = CombatPreference(preference)
-        before = self.raw
-        action, _ = self.progression.choose(before, preference)
-        rule_reason = self.progression.last_reason
-        packet, frame, receipt = self._step_original(action)
-        events = dict(packet["events"])
-        if (not packet["terminated"] and before["guidance"]["phase"] == "battle"
-                and self.raw["guidance"]["phase"] == "battle"):
-            if self.battle_progress is None:
-                self.battle_progress = NavigationProgress(before)
-            self.battle_progress.observe(before, self.raw, events)
-            if self.battle_progress.idle_steps >= STALL_REQUESTS:
-                self._raise_stall(self.battle_progress, receipt["after"], rule_reason)
-        else:
-            self.battle_progress = None
-        time_units = self.time_cost_units(before, events["seconds"])
-        navigation_steps = 0
-        progress = None
-        last_navigation_log = time.monotonic()
-        # The same rules control exits and transitions with balanced priorities.
-        while not packet["terminated"] and self.raw["guidance"]["phase"] != "battle":
-            if progress is None:
-                progress = NavigationProgress(self.raw)
-            if self.check_resources is not None:
-                self.check_resources()
-            navigation, _ = self.progression.choose(self.raw)
-            shop_reason = self.progression.last_reason
-            if type(shop_reason) is str and shop_reason.startswith("shop ") and shop_reason != getattr(self, "last_shop_reason", None):
-                print(f"[RL shop] {shop_reason}", flush=True)
-                self.last_shop_reason = shop_reason
-            before = self.raw
-            packet, frame, navigation_input = self._step_original(navigation)
-            time_units += self.time_cost_units(before, packet["events"]["seconds"])
-            for key in events:
-                events[key] += packet["events"][key]
-            navigation_steps += 1
-            progress.observe(before, self.raw, packet["events"])
-            waiting = not packet["terminated"] and self.raw["guidance"]["phase"] != "battle"
-            stalled = waiting and progress.idle_steps >= STALL_REQUESTS
-            if time.monotonic() - last_navigation_log >= 5 or stalled:
-                detail = {"phase": self.raw["guidance"]["phase"], "level": self.raw["scalars"][2:4],
-                          "native_requests": navigation_steps, "no_progress_requests": progress.idle_steps,
-                          "position": navigation_input["after"], "destination": self.raw["guidance"].get("exit"),
-                          "action": navigation.tolist(), "reason": self.progression.last_reason,
-                          "moved_ticks": navigation_input["moved_ticks"],
-                          "pickups": [{k: p[k] for k in ("kind", "x", "y", "remaining_ms")}
-                                      for p in self.raw["pickups"][:3]]}
-                print(f"[RL navigation] {detail}", flush=True)
-                last_navigation_log = time.monotonic()
-            if stalled:
-                if (detail["phase"] == "exit" and self.raw["scalars"][17]
-                        and self.progression.policy.shop.skip_stalled_purchase()):
-                    print("[RL shop] No progress toward the selected upgrade; follow the verified exit", flush=True)
-                    progress = NavigationProgress(self.raw)
-                    continue
-                self._raise_stall(progress, detail["position"], detail["reason"])
-        observation = stack_frames(frame, None if navigation_steps else self.frame)
-        self.frame = frame
-        self.steps += 1
-        terms = {key: weight * events[key] for key, weight in self.weights.items()}
-        terms["seconds"] = self.weights["seconds"] * time_units
-        reward = float(sum(terms.values()))
-        self.total_reward += reward
+    def _account(self, before, events):
+        terms = {key: self.weights[key] * events[key] for key in self.weights if key in EVENT_KEYS}
+        terms["seconds"] = self.weights["seconds"] * self.time_cost_units(before, events["seconds"])
+        goal = events["pre_final_boss"] or events["victory"]
+        deathless = goal and not (self.episode_events["life_lost"] or events["life_lost"])
+        terms["deathless_bonus"] = self.weights["deathless_bonus"] if deathless else 0.0
         for key, value in terms.items():
             self.episode_reward_terms[key] += value
         for key, value in events.items():
             self.episode_events[key] += value
+        return terms
+
+    def _step_original(self, tactic):
+        before = self.raw
+        action = self.progression.choose(self.decision, tactic)
+        ticks = self.settings["action_repeat"]
+        if self.check_resources is not None:
+            self.check_resources()
+        packet = self.connection.request({"op": "step", "action": action, "ticks": ticks})
+        events = packet.get("events")
+        validate_events(events)
+        receipt = input_receipt(packet, action, ticks)
+        self.read(packet)
+        self.progress.observe(before, self.raw, events)
+        return packet, receipt, self._account(before, events)
+
+    def _advance_rules(self, packet, credit=None, starting_wave=None):
+        """Park only at a live frame where the policy can change native input."""
+        count = 0
+        left_battle = False
+        automatic_tactic = None if self.baseline else TacticalAction.BALANCED
+        while not packet["terminated"] and (
+                self.state.scene is not Scene.BATTLE or not self.baseline and not self.decision.rl_effective):
+            before = self.raw
+            phase = before["guidance"]["phase"]
+            left_battle |= phase != "battle"
+            packet, receipt, terms = self._step_original(automatic_tactic)
+            count += 1
+            if credit is not None:
+                if not left_battle:
+                    for name, value in terms.items():
+                        credit[name] += value
+                else:
+                    # Respawn and item animations can delay survival outcomes.
+                    for name in OUTCOME_TERMS:
+                        credit[name] += terms[name]
+                    if phase != "battle" and before["scalars"][3] == starting_wave:
+                        credit["stage_cleared"] += terms["stage_cleared"]
+            reason = self.progression.last_reason
+            if reason.startswith("shop ") and reason != self.last_shop_reason:
+                print(f"[RL shop] {reason}", flush=True)
+                self.last_shop_reason = reason
+            self._check_progress(packet, receipt, reason, count)
+        return packet, count
+
+    def _check_progress(self, packet, receipt, reason, automatic_requests=0):
+        stalled = (not packet["terminated"] and self.progress.idle_steps >= STALL_REQUESTS)
+        now = time.monotonic()
+        phase = self.raw["guidance"]["phase"]
+        if stalled or automatic_requests and now - self.last_navigation_log >= 5:
+            print(f"[RL navigation] phase={phase}; level={self.raw['scalars'][2:4]}; "
+                  f"automatic_requests={automatic_requests}; no_progress_requests={self.progress.idle_steps}; "
+                  f"position={receipt['after']}; action={receipt['action']}; reason={reason}", flush=True)
+            self.last_navigation_log = now
+        if stalled:
+            if (phase in ("exit", "shop") and self.raw["scalars"][17]
+                    and self.progression.policy.shop.skip_stalled_purchase()):
+                print("[RL shop] No progress toward the selected upgrade; skip this offer", flush=True)
+                self.progress = NavigationProgress(self.raw)
+                self.decision = self.progression.plan(self.state)
+            else:
+                self._raise_stall(self.progress, receipt["after"], reason)
+
+    def _danger_potential(self):
+        context = self.decision.context
+        if not math.isfinite(context.threat_distance):
+            return 0.0
+        if (sum(gap > 0 for gap in context.clearance) <= 1
+                or context.threat_distance < max(1, self.state.tile_size) / 3 or context.threat_ttc <= .10):
+            return -.05
+        return 0.0
+
+    def step(self, tactic):
+        if self.finished or self.navigation_stalled:
+            raise RuntimeError("Original episode ended; reset is required")
+        if self.baseline:
+            if tactic is not None:
+                raise ValueError("The rule baseline does not take a tactical action")
+        else:
+            if isinstance(tactic, bool) or not isinstance(tactic, (int, np.integer)):
+                raise ValueError("Expected a tactical action index")
+            tactic = TacticalAction(tactic)
+        previous_events = self.episode_events.copy()
+        starting_wave = self.raw["scalars"][3]
+        start_potential = self._danger_potential()
+        packet, receipt, credit = self._step_original(tactic)
+        rule_reason = self.progression.last_reason
+        self._check_progress(packet, receipt, rule_reason)
+        packet, automatic_requests = self._advance_rules(packet, credit, starting_wave)
         terminated = packet["terminated"]
         reason = packet.get("terminal_reason")
-        if terminated and reason not in ("game_over", "before_final_boss_defeat"):
+        if terminated and reason not in ("game_over", "before_final_boss_defeat", "victory"):
             raise RuntimeError("Unexpected original ending; final-boss stop guard must be checked")
-        truncated = False
-        self.finished = terminated or truncated
-        info = {**events, "reward_terms": terms, "origin": "stardew-original", "input": receipt,
-                "preference": preference.name, "rule_reason": rule_reason,
-                "navigation_steps": navigation_steps, "terminal_reason": reason,
-                "room_elapsed_seconds": self.room_elapsed_seconds,
+        potential = 0.0 if terminated else self._danger_potential()
+        shaping = max(-.05, min(.05, self.gamma * potential - start_potential))
+        credit["danger_shaping"] = shaping
+        self.episode_reward_terms["danger_shaping"] += shaping
+        reward = float(sum(credit.values()))
+        self.policy_return += reward
+        self.steps += 1
+        self.finished = terminated
+        events = {key: value - previous_events[key] for key, value in self.episode_events.items()}
+        info = {**events, "reward_terms": credit, "origin": "stardew-original", "input": receipt,
+                "tactic": "RULE_BASELINE" if self.baseline else tactic.name,
+                "rule_reason": rule_reason, "navigation_steps": automatic_requests,
+                "terminal_reason": reason, "room_elapsed_seconds": self.room_elapsed_seconds,
                 "level": list(max(self.levels))}
-        if self.finished:
+        if terminated:
             drops = self.episode_events["items_picked"] + self.episode_events["missed_items"]
-            info["episode"] = {"r": self.total_reward, "l": self.steps,
-                               "reward_terms": self.episode_reward_terms.copy(),
+            info["episode"] = {"r": float(sum(self.episode_reward_terms.values())), "l": self.steps,
+                               "policy_return": self.policy_return, "reward_terms": self.episode_reward_terms.copy(),
                                "time_limit": False, "terminal_reason": reason, "levels": sorted(self.levels),
                                "item_pickup_rate": self.episode_events["items_picked"] / drops if drops else None,
                                **self.episode_events}
-        return observation, reward, terminated, truncated, info
+        return self._observation(), reward, terminated, False, info
 
     def close(self):
         self.connection.close()

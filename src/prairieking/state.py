@@ -30,10 +30,25 @@ class Scene(Enum):
     BLOCKED = "blocked"
 
 
-class CombatPreference(IntEnum):
+class TacticalAction(IntEnum):
+    """Low two bits choose movement, high bit requests item use."""
+
     BALANCED = 0
-    AIM = 1
-    LOOT = 2
+    AGGRESSIVE_AIM = 1
+    PRIORITY_LOOT = 2
+    KITE_CENTER = 3
+    BALANCED_USE_NOW = 4
+    AGGRESSIVE_AIM_USE_NOW = 5
+    PRIORITY_LOOT_USE_NOW = 6
+    KITE_CENTER_USE_NOW = 7
+
+    @property
+    def movement_mode(self):
+        return TacticalAction(self & 3)
+
+    @property
+    def use_now(self):
+        return bool(self & 4)
 
 
 @dataclass(frozen=True)
@@ -65,6 +80,29 @@ class Track:
     vx: float = 0.0
     vy: float = 0.0
     health: int | None = None
+    native_kind: int = 0
+
+
+def tracked_velocity(box, previous, elapsed, tile):
+    if previous is None or not 0 < elapsed <= .3:
+        return 0.0, 0.0
+    x, y = box.center
+    px, py = previous.box.center
+    vx, vy = (x - px) / elapsed, (y - py) / elapsed
+    return (vx, vy) if math.hypot(vx, vy) <= tile * 12 else (0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class Pickup:
+    track: Track
+    kind: int
+    value: int
+    remaining_ms: int
+    reachable: bool
+
+    @property
+    def strong(self):
+        return self.kind in (2, 3, 4, 5, 7, 9, 10)
 
 
 @dataclass(frozen=True)
@@ -98,9 +136,6 @@ class GameState:
     combat: Combat | None = None
     shot_obstacles: tuple[Box, ...] = ()
     run_key: tuple = ()
-    own_bullets: tuple[Track, ...] | None = None
-    battle_elapsed: float | None = None
-    loot_phase: bool = False
     native: dict | None = None
 
 
@@ -119,3 +154,30 @@ class Action:
             raise ValueError("Item use must be a boolean")
         if not math.isfinite(self.valid_for) or not 0 < self.valid_for <= 0.2:
             raise ValueError("Action lifetime must be in (0, 0.2] seconds")
+
+
+@dataclass(frozen=True)
+class TacticalContext:
+    attack_mode: bool = False
+    clear_hit: bool = False
+    # In Direction iteration order, excluding STOP. -inf means a rejected move.
+    clearance: tuple[float, ...] = (-math.inf,) * 8
+    threat_distance: float = math.inf
+    threat_ttc: float = math.inf
+    loot: tuple[Pickup, ...] = ()
+
+
+@dataclass(frozen=True)
+class TacticalDecision:
+    actions: tuple[Action, ...]
+    context: TacticalContext = TacticalContext()
+    baseline: Action | None = None
+
+    def action_for(self, tactic):
+        if tactic is None:
+            return self.baseline if self.baseline is not None else self.actions[0]
+        return self.actions[int(tactic)] if len(self.actions) > 1 else self.actions[0]
+
+    @property
+    def rl_effective(self):
+        return len({(action.move, action.aim, action.use_item) for action in self.actions}) > 1

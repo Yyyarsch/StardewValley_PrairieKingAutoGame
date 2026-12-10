@@ -1,15 +1,16 @@
-"""Encode observed original-game fields only. Contains no game simulation."""
+"""Single-frame tactical features shared by training and desktop inference."""
 
 import math
+
 import numpy as np
 
-from .state import CombatPreference, Direction
+from .state import Direction, TacticalAction
 
-SCHEMA = "prairieking.original.v1"
-DIRECTIONS = tuple(Direction)
+SCHEMA = "prairieking.tactical.v2"
+DIRECTIONS = tuple(Direction)  # Native input protocol order.
+BOSS_WAVES = (4, 8, 12)
+OBSERVATION_SIZE = 24 + 16 + 8 * 7 + 8 * 5 + 4 * 7
 PHASES = ("battle", "exit", "menu", "respawn", "transition", "victory", "game_over", "reward", "shop")
-FRAME_SIZE = 728
-OBSERVATION_SIZE = FRAME_SIZE * 2
 
 
 def bounded(value, low, high, *, field="numeric field"):
@@ -18,80 +19,106 @@ def bounded(value, low, high, *, field="numeric field"):
     return value
 
 
-def encode_frame(raw):
+def validate_native(raw):
+    """Check the unchanged native protocol before constructing tactical state."""
     if (type(raw) is not dict or raw.get("origin") != "stardew-original"
             or raw.get("schema") != 1 or raw.get("phase") not in PHASES):
-        raise ValueError("Expected original Stardew Valley state; simulated states are unsupported")
-    width, height = bounded(raw["width"], 1, 4096), bounded(raw["height"], 1, 4096)
-    player = raw["player"]
-    if type(player) is not list or len(player) != 4:
-        raise ValueError("Missing original player bounds")
-    px, py, pw, ph = (bounded(v, -8192, 8192) for v in player)
-    cx, cy = px + pw / 2, py + ph / 2
-    scalars = raw["scalars"]
-    if type(scalars) is not list or len(scalars) != 28:
-        raise ValueError("Incomplete original-game scalar fields")
-    values = np.zeros(FRAME_SIZE, dtype=np.float32)
-    scales = (20, 200, 10, 20, 120000, 10000, 1000, 100, 10, 10, 15000, 15000,
-              3600000, 512, 512, 512, 512, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
-    values[:4] = (cx / width, cy / height, pw / width, ph / height)
-    values[4:32] = [bounded(v, -10000000, 10000000) / scale for v, scale in zip(scalars, scales)]
-    tiles = raw["tiles"]
-    if type(tiles) is not list or len(tiles) != 256:
-        raise ValueError("Expected the original 16x16 map")
-    values[32:288] = [bounded(tile, 0, 100) / 10 for tile in tiles]
-    offset = 288
-    for name, count, stride in (("enemies", 16, 7), ("enemy_bullets", 16, 5),
-                                 ("own_bullets", 16, 5), ("pickups", 16, 6), ("store", 8, 5)):
-        entities = raw[name]
-        if type(entities) is not list or len(entities) > 512 or any(type(e) is not dict for e in entities):
-            raise ValueError("Invalid bounded original-game entity list")
-        for entity in entities:
-            for key in ("x", "y"):
-                bounded(entity[key], -8192, 8192)
-        nearest = sorted(entities, key=lambda e: ((e["x"] - cx)**2 + (e["y"] - cy)**2, e["id"]))[:count]
-        for index, entity in enumerate(nearest):
-            row = [1, (entity["x"] - cx) / width, (entity["y"] - cy) / height]
-            if name == "enemies":
-                row += [bounded(entity["width"], 1, 512) / width,
-                        bounded(entity["height"], 1, 512) / height,
-                        bounded(entity["kind"], -100, 100) / 10, bounded(entity["health"], 0, 100000) / 100]
-            elif name in ("enemy_bullets", "own_bullets"):
-                row += [bounded(entity["dx"], -1000, 1000) / 8, bounded(entity["dy"], -1000, 1000) / 8]
-            elif name == "pickups":
-                kind = bounded(entity["kind"], -100, 100)
-                # Native duration is an Int32 game field. Boss rewards may
-                # outlive ordinary drops; a one-million-ms cap is not part of
-                # the original contract. Clamp only the normalized feature,
-                # leaving the native duration/expiry and reward events intact.
-                duration = bounded(entity["remaining_ms"], -(2**31), 2**31 - 1,
-                                   field=f"pickup remaining_ms (kind={kind})")
-                row += [kind / 10,
-                        max(-1.0, min(1.0, duration / 15000)),
-                        bounded(entity["value"], 0, 5) / 5]
-            else:
-                row += [bounded(entity["kind"], -100, 100) / 20, bounded(entity["price"], 0, 10000) / 100]
-            values[offset + index * stride:offset + (index + 1) * stride] = row
-        offset += count * stride
-    effects = raw["effects"]
-    if type(effects) is not list or len(effects) != 11:
-        raise ValueError("Missing original effect timers")
-    values[696:707] = [bounded(v, 0, 1000000) / 15000 for v in effects]
-    held = raw["held_item"]
-    if type(held) is not int or not -1 <= held <= 10:
+        raise ValueError("Expected original Stardew Valley state")
+    for key in ("width", "height"):
+        if type(raw[key]) is not int:
+            raise ValueError("Invalid original field dimensions")
+        bounded(raw[key], 1, 4096)
+    for key, size, low, high in (("player", 4, -8192, 8192), ("scalars", 28, -1e8, 1e8),
+                                  ("effects", 11, 0, 2**31 - 1)):
+        values = raw[key]
+        if type(values) is not list or len(values) != size:
+            raise ValueError(f"Incomplete original {key}")
+        for value in values:
+            bounded(value, low, high, field=key)
+    for size in raw["player"][2:]:
+        bounded(size, 1, 512, field="player size")
+    if type(raw["held_item"]) is not int or not -1 <= raw["held_item"] <= 10:
         raise ValueError("Invalid held-item type")
-    values[707 + held + 1] = 1
-    values[719 + PHASES.index(raw["phase"])] = 1
+    for key in ("enemies", "enemy_bullets", "pickups", "store"):
+        entities = raw[key]
+        if type(entities) is not list or len(entities) > 512:
+            raise ValueError(f"Invalid original {key}")
+        for e in entities:
+            if type(e) is not dict or type(e.get("id")) is not int:
+                raise ValueError(f"Invalid original {key} identity")
+            for axis in ("x", "y"):
+                bounded(e[axis], -8192, 8192, field=key + " position")
+            if key == "enemies":
+                for axis in ("width", "height"):
+                    bounded(e[axis], 1, 512, field="enemy size")
+                bounded(e["health"], 0, 100000, field="enemy health")
+                bounded(e["kind"], -100, 100, field="enemy kind")
+            elif key == "enemy_bullets":
+                for axis in ("dx", "dy"):
+                    bounded(e[axis], -1000, 1000, field="projectile velocity")
+            elif key == "pickups":
+                bounded(e["remaining_ms"], -(2**31), 2**31 - 1, field="pickup remaining_ms")
+                bounded(e["kind"], -100, 100, field="pickup kind")
+                if e["value"] not in (0, 1, 5):
+                    raise ValueError("Invalid original coin value")
+            else:
+                bounded(e["kind"], 0, 100, field="shop kind")
+                bounded(e["price"], 0, 10000, field="shop price")
+
+
+def encode_observation(state, context):
+    """Encode a GameState and the geometry from the rules that will act on it."""
+    raw = state.native
+    scalars, effects = raw["scalars"], raw["effects"]
+    x, y = state.player.box.center
+    w, h = state.width, state.height
+    tile = state.tile_size or min(w, h) / 16
+    # Spread can be read from the native shot pattern. Wheel produces eight
+    # sets of rays, weapon spread produces three rays in each set.
+    rays = max((len(rays) for _, rays in state.combat.shot_patterns), default=0) if state.combat else 0
+    spread = rays > (8 if effects[2] > 0 else 1)
+    player = [
+        2 * x / w - 1, 2 * y / h - 1, x / w, (w - x) / w, y / h, (h - y) / h,
+        scalars[0] / 10, scalars[1] / 100, scalars[2] / 2, scalars[3] / 12,
+        scalars[3] in BOSS_WAVES, scalars[4] / 80000,
+        scalars[9] / 3, scalars[7] / 6, scalars[8] / 3, spread,
+        scalars[10] / 3000, raw["held_item"] / 10,
+        effects[2] / 15000, effects[3] / 15000, scalars[20], effects[6] / 15000,
+        effects[7] / 15000, max(effects[9], effects[10]) / 15000,
+    ]
+    geometry = [
+        context.attack_mode, context.clear_hit, *(gap / (2 * tile) for gap in context.clearance),
+        min(1, context.threat_distance / (4 * tile)), min(1, context.threat_ttc / .25),
+        len(state.enemies) / 32, len(state.bullets) / 32, len(context.loot) / 16,
+        sum(gap > 0 for gap in context.clearance) / 8,
+    ]
+
+    def relative(track):
+        tx, ty = track.box.center
+        return [1, (tx - x) / w, (ty - y) / h]
+
+    def nearest(tracks):
+        return sorted(tracks, key=lambda t: (math.dist(t.box.center, (x, y)), t.identifier))[:8]
+
+    enemies = [relative(t) + [t.vx / (tile * 12), t.vy / (tile * 12),
+                              (t.health or 0) / 100, t.native_kind / 10] for t in nearest(state.enemies)]
+    bullets = [relative(t) + [t.vx / (tile * 12), t.vy / (tile * 12)] for t in nearest(state.bullets)]
+    # Coin value and drop category fit in two fields: normal, coin, strong, life.
+    loot = [relative(p.track) + [p.remaining_ms / 15000, p.value / 5,
+            1.0 if p.kind == 8 else .5 if p.strong else 0.0 if p.value else -1.0, p.reachable]
+            for p in context.loot[:4]]
+    values = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
+    values[:40] = player + geometry
+    for offset, width, rows in ((40, 7, enemies), (96, 5, bullets), (136, 7, loot)):
+        for index, row in enumerate(rows):
+            start = offset + index * width
+            values[start:start + width] = row
+    np.clip(values, -1, 1, out=values)
     if not np.isfinite(values).all():
-        raise ValueError("Non-finite original-game features")
-    return np.clip(values, -1, 1)
-
-
-def stack_frames(frame, previous=None):
-    return np.concatenate((frame, frame if previous is None else previous)).astype(np.float32)
+        raise ValueError("Non-finite tactical observation")
+    return values
 
 
 def metadata():
-    return {"schema": SCHEMA, "shape": [OBSERVATION_SIZE], "frame_size": FRAME_SIZE,
-            "dtype": "float32", "frame_history": 2, "rule_preferences": [p.name for p in CombatPreference],
-            "origin": "stardew-original"}
+    return {"schema": SCHEMA, "shape": [OBSERVATION_SIZE], "dtype": "float32",
+            "tactical_actions": [action.name for action in TacticalAction], "origin": "stardew-original"}

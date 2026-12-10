@@ -7,16 +7,19 @@ import sys
 
 
 EVALUATION_SEED = 2000000
+DEFAULT_EPISODES = 10
 
 
-def evaluate(model, config, episodes=3, seed=EVALUATION_SEED, guard=None):
+def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *, normalizer=None):
     from prairieking_training.env import OriginalGameEnv
     from prairieking_training.train import episode_progress
-    from prairieking.state import CombatPreference
     if type(episodes) is not int or not 1 <= episodes <= 100:
         raise ValueError("Invalid original evaluation episode count")
+    if model is not None and (normalizer is None or normalizer.training or normalizer.norm_reward):
+        raise ValueError("PPO evaluation requires frozen checkpoint normalization and raw rewards")
     env = OriginalGameEnv(config["environment"], config["rewards"],
-                          check_resources=None if guard is None else guard.check)
+                          check_resources=None if guard is None else guard.check, gamma=config["gamma"],
+                          baseline=model is None)
     reports = []
     try:
         if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
@@ -26,9 +29,9 @@ def evaluate(model, config, episodes=3, seed=EVALUATION_SEED, guard=None):
             while True:
                 if guard is not None:
                     guard.check()
-                preference = CombatPreference.BALANCED if model is None else int(
-                    model.predict(observation, deterministic=True)[0].item())
-                observation, _, terminated, truncated, info = env.step(preference)
+                tactic = None if model is None else int(
+                    model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
+                observation, _, terminated, truncated, info = env.step(tactic)
                 if truncated:
                     raise RuntimeError("Cannot compare an incomplete original game")
                 if terminated:
@@ -105,17 +108,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", type=Path, nargs="+", metavar="MODEL",
                         help="Model archives in training order for same-seed comparison")
-    parser.add_argument("--episodes", type=int, default=3)
+    parser.add_argument("--episodes", type=int, default=DEFAULT_EPISODES)
     parser.add_argument("--compare-baseline", action="store_true", help="Replay the same seeds with balanced rules")
     parser.add_argument("--promote", action="store_true",
                         help="Publish only a candidate that improves on the selected model or balanced rules")
     parser.add_argument("--port", type=int, help="Override the local/SSH-forwarded original adapter port")
     args = parser.parse_args(argv)
-    from stable_baselines3 import PPO
+    if not 1 <= args.episodes <= 100:
+        parser.error("--episodes must be between 1 and 100")
     import torch
     from prairieking import SURVIVAL_SELECTION
-    from prairieking_training.train import PROJECT, read_bundle, resolve_selected_model, save_model
+    from prairieking_training.train import PROJECT, load_verified_model, read_bundle, resolve_selected_model, save_model
     from prairieking_training.memory import MemoryGuard
+    from prairieking_training.normalization import make_normalizer, read_stats
     documents = [read_bundle(path) for path in args.models]
     contract = documents[0]["training_contract"]
     if any(doc["training_contract"] != contract for doc in documents[1:]):
@@ -124,7 +129,7 @@ def main(argv=None):
     config = saved_config
     if args.port is not None:
         config = {**saved_config, "environment": {**saved_config["environment"], "ports": [args.port]}}
-    output = selected = selected_sha256 = None
+    output = selected = selected_document = selected_sha256 = None
     if args.promote:
         output = (PROJECT / saved_config["output"]).resolve()
         if not output.is_relative_to((PROJECT / "build/rl").resolve()):
@@ -133,15 +138,21 @@ def main(argv=None):
             parser.error("Only checkpoints with completed PPO updates can be promoted")
         selected = resolve_selected_model(output)
         if selected is not None:
-            selected_sha256 = read_bundle(selected, saved_config)["sha256"]
+            selected_document = read_bundle(selected, saved_config)
+            selected_sha256 = selected_document["sha256"]
     torch.set_num_threads(config["torch_threads"])
     guard = MemoryGuard(config)
     guard.check(force=True)
+
+    def evaluate_checkpoint(path, document):
+        stats = read_stats(path, document)
+        normalizer = make_normalizer(None, config["gamma"], stats, training=False)
+        model = load_verified_model(path, document)
+        return evaluate(model, config, args.episodes, guard=guard, normalizer=normalizer)
+
     results = []
     for path, document in zip(args.models, documents):
-        model = PPO.load(str(path), device="cpu")
-        metrics = evaluate(model, config, args.episodes, guard=guard)
-        del model
+        metrics = evaluate_checkpoint(path, document)
         entry = {"checkpoint": str(path), "steps": document["num_timesteps"], "metrics": metrics}
         if results:
             entry["comparison_to_previous"] = compare_reports(results[-1]["metrics"], metrics)
@@ -155,9 +166,7 @@ def main(argv=None):
         if selected is None:
             reference = result["baseline"]
         else:
-            model = PPO.load(str(selected), device="cpu")
-            reference = evaluate(model, config, args.episodes, guard=guard)
-            del model
+            reference = evaluate_checkpoint(selected, selected_document)
         result["reference"] = {"checkpoint": str(selected) if selected else "balanced_rules", "metrics": reference}
         winner = None
         for index, entry in enumerate(results):
@@ -181,9 +190,9 @@ def main(argv=None):
                       "reference": reference, "comparison": entry["comparison_to_reference"],
                       "criterion": promotion_reason(reference, entry["metrics"]),
                       "candidate_sha256": document["sha256"], "reference_sha256": selected_sha256}
-            model = PPO.load(str(args.models[winner]), device="cpu")
+            model = load_verified_model(args.models[winner], document)
             save_model(model, output, "best_model", saved_config, report=report, publish=True,
-                       training_episode=document.get("training_episode"))
+                       normalization=read_stats(args.models[winner], document))
             result["promotion"] = {"status": "promoted", "candidate": entry["checkpoint"],
                                    "checkpoint": str(output / "best_model.zip"), "criterion": report["criterion"]}
     print(json.dumps(result, indent=2), flush=True)

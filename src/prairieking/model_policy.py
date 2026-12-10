@@ -5,6 +5,7 @@ import hashlib
 from io import BytesIO
 from itertools import islice
 import json
+import math
 from pathlib import Path
 import sys
 import zipfile
@@ -12,18 +13,18 @@ import zipfile
 import numpy as np
 
 from . import has_survival_selection
-from .real_observation import OBSERVATION_SIZE, encode_frame, stack_frames, metadata
-from .state import CombatPreference, Scene
+from .real_observation import OBSERVATION_SIZE, encode_observation, metadata, validate_native
+from .state import Scene, TacticalAction
 from .policy import RulePolicy
 
-POLICY_FORMAT = "prairieking.numpy_rule_preferences.v1"
+POLICY_FORMAT = "prairieking.numpy_tactical_v3"
 
 
 class PolicyUnavailable(ValueError):
     pass
 
 
-class LegacyDirectActor(PolicyUnavailable):
+class LegacyActor(PolicyUnavailable):
     pass
 
 
@@ -36,22 +37,26 @@ def read_manifest(path):
     if path.stat().st_size > 131072:
         raise PolicyUnavailable("模型清单超过大小限制")
     document = json.loads(path.read_text(encoding="utf-8"))
-    if document.get("format") == "prairieking.numpy_actor.original.v1":
-        raise LegacyDirectActor("旧模型直接输出按键，与规则优化模型不兼容")
-    if (document.get("schema") != 1 or document.get("format") != POLICY_FORMAT
+    if document.get("format") in ("prairieking.numpy_actor.original.v1", "prairieking.numpy_rule_preferences.v1",
+                                  "prairieking.numpy_tactical_v2"):
+        raise LegacyActor("旧模型与归一化战术模型不兼容")
+    if (document.get("schema") != 3 or document.get("format") != POLICY_FORMAT
             or document.get("observation") != metadata()):
         raise PolicyUnavailable("模型特征或动作版本不兼容；不能直接使用导航或其他版本模型")
     layers = document.get("layers")
     if (type(layers) is not list or not 1 <= len(layers) <= 2
-            or any(type(size) is not int or not 8 <= size <= 128 for size in layers)):
+            or any(type(size) is not int or not 8 <= size <= 256 for size in layers)):
         raise PolicyUnavailable("不支持的模型网络结构")
+    clip = document.get("clip_obs")
+    if type(clip) not in (int, float) or not math.isfinite(clip) or not 0 < clip <= 100:
+        raise PolicyUnavailable("模型缺少有效的归一化裁剪范围")
     if type(document.get("num_timesteps")) is not int or document["num_timesteps"] <= 0:
         raise PolicyUnavailable("模型没有有效训练步数")
     engine = document.get("engine")
     if (type(engine) is not dict or type(engine.get("game_version")) is not str
             or type(engine.get("game_sha256")) is not str or len(engine["game_sha256"]) != 64):
         raise PolicyUnavailable("模型缺少原版游戏来源版本")
-    for key, low, high in (("action_repeat", 1, 8), ("max_steps", 0, 200000)):
+    for key, low, high in (("action_repeat", 1, 8), ("max_steps", 0, 0)):
         if type(document.get(key)) is not int or not low <= document[key] <= high:
             raise PolicyUnavailable("模型缺少有效决策时间契约")
     try:
@@ -80,17 +85,28 @@ class ModelPolicy:
         if hashlib.sha256(raw).hexdigest() != self.document["sha256"]:
             raise PolicyUnavailable("模型权重与 JSON 不匹配，请在文件传输结束后再启动")
         count = len(self.document["layers"]) + 1
-        keys = {f"{kind}{index}" for index in range(count) for kind in ("w", "b")}
+        keys = {f"{kind}{index}" for index in range(count) for kind in ("w", "b")} | {
+            "obs_mean", "obs_std", "clip_obs"}
         with zipfile.ZipFile(BytesIO(raw)) as archive:
             entries = archive.infolist()
             if (len(entries) != len(keys) or sum(item.file_size for item in entries) > 2097152
                     or {item.filename for item in entries} != {key + ".npy" for key in keys}):
                 raise PolicyUnavailable("模型权重归档结构无效")
-        dimensions = [OBSERVATION_SIZE, *self.document["layers"], len(CombatPreference)]
+        dimensions = [OBSERVATION_SIZE, *self.document["layers"], len(TacticalAction)]
         self.weights = []
         with np.load(BytesIO(raw), allow_pickle=False) as arrays:
             if set(arrays.files) != keys:
                 raise PolicyUnavailable("模型参数集合不完整")
+            self.obs_mean, self.obs_std = arrays["obs_mean"], arrays["obs_std"]
+            clip = arrays["clip_obs"]
+            if (any(a.shape != (OBSERVATION_SIZE,) or a.dtype != np.float32 or not np.isfinite(a).all()
+                    for a in (self.obs_mean, self.obs_std))
+                    or np.any(self.obs_std <= 0) or clip.shape != () or clip.dtype != np.float32
+                    or float(clip) != self.document["clip_obs"]):
+                raise PolicyUnavailable("模型归一化参数无效")
+            self.obs_mean.setflags(write=False)
+            self.obs_std.setflags(write=False)
+            self.clip_obs = float(clip)
             for index, (inputs, outputs) in enumerate(zip(dimensions, dimensions[1:])):
                 weight, bias = arrays[f"w{index}"], arrays[f"b{index}"]
                 if (weight.shape != (outputs, inputs) or bias.shape != (outputs,)
@@ -101,8 +117,7 @@ class ModelPolicy:
                 bias.setflags(write=False)
                 self.weights.append((weight, bias))
         self.period = self.document["action_repeat"] / 60
-        self.previous_frame = None
-        self.preference = None
+        self.tactic = None
         self.previous_time = None
         self.previous_run = None
         self.progression = RulePolicy()
@@ -113,6 +128,7 @@ class ModelPolicy:
         values = np.asarray(observation, dtype=np.float32)
         if values.shape != (OBSERVATION_SIZE,) or not np.isfinite(values).all() or np.any(np.abs(values) > 1):
             raise PolicyUnavailable("推理特征不满足训练契约")
+        values = np.clip((values - self.obs_mean) / self.obs_std, -self.clip_obs, self.clip_obs)
         for index, (weight, bias) in enumerate(self.weights):
             # Tiny single-state matrices: avoid a BLAS thread pool in the GUI process.
             values = np.einsum("ij,j->i", weight, values, optimize=False) + bias
@@ -120,7 +136,7 @@ class ModelPolicy:
                 values = np.tanh(values)
         if not np.isfinite(values).all():
             raise PolicyUnavailable("模型输出含非有限数值")
-        return CombatPreference(int(np.argmax(values)))
+        return TacticalAction(int(np.argmax(values)))
 
     def validate_state(self, state):
         if type(state.native) is not dict or state.native.get("origin") != "stardew-original":
@@ -130,24 +146,24 @@ class ModelPolicy:
 
     def choose(self, state):
         if state.scene is not Scene.BATTLE or state.player is None:
-            self.preference = self.previous_time = self.previous_frame = None
+            self.tactic = self.previous_time = None
             if state.scene is Scene.EXIT and state.player is not None:
                 self.validate_state(state)
-            return self.progression.choose(state)
+            return self.progression.choose(state, command_seconds=self.period, tactic=TacticalAction.BALANCED)
         self.validate_state(state)
-        gap = None if self.previous_time is None else state.captured_at - self.previous_time
-        if (self.previous_run == state.run_key and self.preference is not None
-                and gap is not None and 0 <= gap < self.period):
-            return self.progression.choose(state, preference=self.preference, command_seconds=self.period)
         try:
-            frame = encode_frame(state.native)
+            validate_native(state.native)
+            decision = self.progression.plan(state, age=0.0, command_seconds=self.period)
+            if not decision.rl_effective:
+                self.tactic = self.previous_time = None
+                return decision.action_for(TacticalAction.BALANCED)
+            gap = None if self.previous_time is None else state.captured_at - self.previous_time
+            if self.previous_run != state.run_key or self.tactic is None or gap is None or not 0 <= gap < self.period:
+                self.tactic = self.predict(encode_observation(state, decision.context))
+                self.previous_run, self.previous_time = state.run_key, state.captured_at
         except (ValueError, KeyError, TypeError) as error:
             raise PolicyUnavailable("原版模型状态字段不完整或无效，已暂停按键") from error
-        previous = self.previous_frame if self.previous_run == state.run_key and gap is not None and 0 <= gap < .3 else None
-        self.preference = self.predict(stack_frames(frame, previous))
-        self.previous_frame = frame
-        self.previous_run, self.previous_time = state.run_key, state.captured_at
-        return self.progression.choose(state, preference=self.preference, command_seconds=self.period)
+        return decision.action_for(self.tactic)
 
 
 def load_policy(root=None):
@@ -163,7 +179,7 @@ def load_policy(root=None):
     for path in candidates:
         try:
             document, timestamp = read_manifest(path)
-        except LegacyDirectActor:
+        except LegacyActor:
             continue
         if has_survival_selection(document):
             ranked.append((timestamp, path))

@@ -9,7 +9,7 @@ import os
 import threading
 import time
 
-from .state import Box, Combat, Direction, GameState, Scene, Track
+from .state import Box, Combat, Direction, GameState, Scene, Track, tracked_velocity
 
 
 PIPE = r"\\.\pipe\PrairieKing.ReadOnlyState.v3"
@@ -192,11 +192,23 @@ class Decoder:
             previous = self.previous
             dt = captured_at - previous.state.captured_at if previous else 0
             continuous = previous and (previous.pid, *previous.context) == context and 0 < dt < .4
-            old = {(t.kind, t.identifier): t for t in
-                   (previous.state.enemies + previous.state.coins) } if continuous else {}
+            native = packet.get("native")
+            prior_native = previous.state.native if continuous else None
+            native_dt = dt
+            if type(native) is dict and type(prior_native) is dict:
+                current = native["scalars"]
+                prior = prior_native["scalars"]
+                if type(current) is not list or len(current) != 28 or type(prior) is not list or len(prior) != 28:
+                    raise ValueError("Invalid native tracking clock")
+                if current[2:4] == prior[2:4]:
+                    native_dt = (number(current[12], 0, 1e8) - number(prior[12], 0, 1e8)) / 1000
+                else:
+                    native_dt = 0
+            tracking = continuous and battle and previous.state.scene is Scene.BATTLE
+            old = {t.identifier: t for t in previous.state.enemies} if tracking else {}
 
-            def entities(name, kind, size, values=None):
-                values = packet[name] if values is None else values
+            def entities(name, kind, size):
+                values = packet[name]
                 if type(values) is not list or len(values) > 512:
                     raise ValueError("Entity collection exceeds limit")
                 tracks, identifiers = [], set()
@@ -207,21 +219,16 @@ class Decoder:
                     identifiers.add(identifier)
                     bounds = box(item, size)
                     vx = vy = 0.0
-                    if kind in ("bullet", "own_bullet"):
+                    if kind == "bullet":
                         vx = number(item["motion_x_per_tick"], -tile * 2, tile * 2) * 60
                         vy = number(item["motion_y_per_tick"], -tile * 2, tile * 2) * 60
-                    elif (kind, identifier) in old:
-                        prior = old[kind, identifier]
-                        before = prior.box.center
-                        vx, vy = ((bounds.center[0] - before[0]) / dt, (bounds.center[1] - before[1]) / dt)
-                        if math.hypot(vx, vy) > tile * 12:
-                            vx = vy = 0.0  # Teleport/knockback is not a sustainable velocity.
-                        elif prior.vx or prior.vy:
-                            vx, vy = .5 * vx + .5 * prior.vx, .5 * vy + .5 * prior.vy
+                    elif kind == "enemy":
+                        vx, vy = tracked_velocity(bounds, old.get(identifier), native_dt, tile)
                     if kind == "coin" and integer(item["coin_value"], 0, 5) not in (1, 5):
                         continue
                     health = integer(item.get("health", 1), 0, 100000) if kind == "enemy" else None
-                    tracks.append(Track(identifier, kind, bounds, 1.0, vx, vy, health))
+                    native_kind = integer(item.get("kind", 0), -100, 100) if kind == "enemy" else 0
+                    tracks.append(Track(identifier, kind, bounds, 1.0, vx, vy, health, native_kind))
                 return tuple(tracks)
 
             if continuous and previous.state.player is not None:
@@ -230,22 +237,13 @@ class Decoder:
                 vy = (player.box.center[1] - before[1]) / dt
                 if math.hypot(vx, vy) <= tile * 30:
                     player = Track(0, "player", player.box, 1.0, vx, vy)
-            own_bullets, elapsed, loot_phase = None, None, False
-            policy_state = packet.get("policy_state")
-            if policy_state is not None:
-                if type(policy_state) is not dict or type(policy_state.get("loot_phase")) is not bool:
-                    raise ValueError("Invalid actor observation extension")
-                elapsed = number(policy_state["battle_elapsed_seconds"], 0, 864000)
-                loot_phase = policy_state["loot_phase"]
-                own_bullets = entities("own_bullets", "own_bullet", max(2, tile / 4),
-                                       policy_state["own_bullets"])
             state = GameState(sequence, captured_at, width, height,
                               Scene.EXIT if destination else Scene.BATTLE if battle else Scene.BLOCKED, player,
                               entities("enemies", "enemy", tile),
                               entities("enemy_bullets", "bullet", max(2, tile / 6)), obstacles,
                               1.0 if battle or destination else 0.0, entities("pickups", "coin", tile),
                               destination, exit_direction, tile, combat, shot_obstacles, (pid, instance, encounter),
-                              own_bullets, elapsed, loot_phase, packet.get("native"))
+                              native=native)
             result = Snapshot(instance, encounter, pid, state, True, battle,
                               number(packet["read_ms"], 0, 1000),
                               integer(packet["own_bullet_count"], 0, 10000), phase=phase)

@@ -12,7 +12,7 @@ SHOP_CONTACT_BLOCKED = "shop item contact is blocked"
 
 
 class ShopDecision:
-    """One budgeted purchase per original shop visit; movement buys in-game."""
+    """Buy affordable upgrades while the original shop keeps offering them."""
 
     # ITEM_* constants read from the supported original game assembly.
     ITEMS = {0: (30, "fire speed"), 1: (30, "fire speed"), 2: (30, "fire speed"),
@@ -22,19 +22,23 @@ class ShopDecision:
 
     def __init__(self):
         self.visit = self.choice = None
-        self.done = False
+        self.excluded = set()
+        self._clear_choice()
+
+    def skip_stalled_purchase(self):
+        if self.choice is None:
+            return False
+        self._finish_choice()
+        return True
+
+    def _clear_choice(self):
+        self.choice = None
         self.contact_direction = Direction.STOP
         self.contact_steps = 0
 
-    def skip_stalled_purchase(self):
-        if self.choice is None or self.done:
-            return False
-        self.done = True
-        return True
-
-    def _leave(self, state, reason):
-        self.done = True
-        return replace(exit_action(state), reason=reason)
+    def _finish_choice(self):
+        self.excluded.add(self.choice[:3])
+        self._clear_choice()
 
     def choose(self, state, *, command_seconds=.05):
         native = state.native
@@ -43,42 +47,74 @@ class ShopDecision:
             return None
         visit = (state.run_key, *native["scalars"][2:4])
         if visit != self.visit:
-            self.visit, self.choice, self.done = visit, None, False
-            self.contact_direction = Direction.STOP
-            self.contact_steps = 0
+            self.visit = visit
+            self.excluded.clear()
+            self._clear_choice()
         offers = native.get("store", ())
         lives, coins = native["scalars"][:2]
-        if self.done:
-            return self._leave(state, "shop choice completed; follow exit")
-        if self.choice is None:
-            affordable = [o for o in offers if o["kind"] in self.ITEMS and 0 <= o["price"] <= coins]
-            if not affordable:
-                return self._leave(state, "shop skip: no affordable supported upgrade")
+        note = ""
+        if self.choice is not None and coins < self.choice[3]:
+            note = "shop purchase observed; "
+            self._finish_choice()
 
-            def priority(o):
-                value = self.ITEMS[o["kind"]][0]
-                if o["kind"] == 5 and lives <= 1:
-                    value = 100
-                elif 6 <= o["kind"] <= 8 and native["scalars"][7] <= 1:
-                    value += 10
-                elif 0 <= o["kind"] <= 2 and native["scalars"][9] == 0:
-                    value += 5
-                elif o["kind"] in (3, 4) and native["scalars"][8] == 0 and native["scalars"][2] > 0:
-                    value += 20
-                return value, -o["price"], -o["kind"]
+        def priority(o):
+            value = self.ITEMS[o["kind"]][0]
+            if o["kind"] == 5 and lives <= 1:
+                value = 100
+            elif 6 <= o["kind"] <= 8 and native["scalars"][7] <= 1:
+                value += 10
+            elif 0 <= o["kind"] <= 2 and native["scalars"][9] == 0:
+                value += 5
+            elif o["kind"] in (3, 4) and native["scalars"][8] == 0 and native["scalars"][2] > 0:
+                value += 20
+            return value, -o["price"], -o["kind"]
+
+        while True:
+            action, reason = self._approach(state, offers, coins, command_seconds, priority)
+            if action is not None:
+                return replace(action, reason=note + action.reason)
+            note += reason
+            self._finish_choice()
+
+    def _leave_shop(self, state, offers):
+        route = exit_action(state)
+        if route.move is not Direction.STOP or not offers:
+            return route
+        # Shop items are soft avoidance zones, not solid walls. If the player
+        # ends up inside an excluded/skipped product box, drop those virtual
+        # boxes first (keeping solid map tiles and the merchant), then drop all
+        # product boxes if still completely boxed in.
+        excluded_points = {(x, y) for _, x, y in self.excluded}
+        all_points = {(o["x"], o["y"]) for o in offers}
+        for points in (excluded_points, all_points):
+            if not points:
+                continue
+            obstacles = tuple(
+                o for o in state.obstacles
+                if not any(abs(o.center[0] - px) < 1 and abs(o.center[1] - py) < 1 for px, py in points))
+            candidate = exit_action(replace(state, obstacles=obstacles))
+            if candidate.move is not Direction.STOP:
+                return candidate
+        return route
+
+    def _approach(self, state, offers, coins, command_seconds, priority):
+        if self.choice is None:
+            affordable = [o for o in offers if o["kind"] in self.ITEMS and 0 <= o["price"] <= coins
+                          and (o["kind"], o["x"], o["y"]) not in self.excluded]
+            if not affordable:
+                return replace(self._leave_shop(state, offers),
+                               reason="shop skip: no affordable supported upgrade; follow exit"), ""
             selected = max(affordable, key=priority)
             self.choice = selected["kind"], selected["x"], selected["y"], coins
-        kind, x, y, starting_coins = self.choice
+        kind, x, y, _ = self.choice
         offer = next((o for o in offers if (o["kind"], o["x"], o["y"]) == (kind, x, y)), None)
-        if coins < starting_coins:
-            return self._leave(state, "shop purchase observed; follow exit")
         if offer is None:
-            return self._leave(state, "shop selection no longer offered; follow exit")
+            return None, "shop selection no longer offered; "
         if offer["price"] > coins:
-            return self._leave(state, "shop price changed; leave without purchase")
+            return None, "shop price changed; "
         contacting = self.contact_direction is not Direction.STOP
         if contacting and self.contact_steps == 0:
-            return self._leave(state, "shop skip: contact attempt ended without purchase; follow exit")
+            return None, "shop skip: contact attempt ended without purchase; "
         # Keep every other product/merchant blocking; only approach the choice.
         obstacles = tuple(o for o in state.obstacles if not (
             abs(o.center[0] - x) < 1 and abs(o.center[1] - y) < 1))
@@ -87,7 +123,7 @@ class ShopDecision:
                                     exit_direction=Direction.STOP), contact_step=speed * command_seconds,
                             contact_direction=self.contact_direction)
         if route.reason == SHOP_CONTACT_BLOCKED or (contacting and route.move is Direction.STOP):
-            return self._leave(state, "shop skip: contact path became blocked; follow exit")
+            return None, "shop skip: contact path became blocked; "
         if route.reason == SHOP_CONTACT:
             if not contacting:
                 self.contact_direction = route.move
@@ -95,10 +131,10 @@ class ShopDecision:
             self.contact_steps -= 1
         return replace(route, valid_for=command_seconds,
                        reason=f"shop select {self.ITEMS[kind][1]}: type={kind}, price={offer['price']}, "
-                              f"coins={coins}, target=({x:g}, {y:g}); {route.reason}")
+                              f"coins={coins}, target=({x:g}, {y:g}); {route.reason}"), ""
 
 
-def firing_destination(state, target, age=0.0):
+def firing_destination(state, target, age=0.0, *, excluded=()):
     """Nearest reachable tile with a real clear shot; bounded to the native grid."""
     if state.player is None or state.combat is None or state.tile_size <= 0:
         return None
@@ -108,6 +144,7 @@ def firing_destination(state, target, age=0.0):
         return None
     x, y = state.player.box.center
     margin = max(state.player.box.width, state.player.box.height) / 2 + 3
+    skipped = set(excluded) if excluded else ()
 
     def clear(px, py):
         if not (margin <= px <= state.width - margin and margin <= py <= state.height - margin):
@@ -126,7 +163,7 @@ def firing_destination(state, target, age=0.0):
     while queue:
         cx, cy = queue.popleft()
         px, py = (cx + .5) * tile, (cy + .5) * tile
-        if clear(px, py):
+        if (px, py) not in skipped and clear(px, py):
             shots = solutions(profile, age, shift=(px - x, py - y))
             if shots and shots[0].hit:
                 return px, py
