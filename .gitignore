@@ -33,3 +33,4 @@ dist/
 /PrairieKing.exe
 *.egg-info/
 *.log
+eval_*.json
