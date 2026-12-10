@@ -1,0 +1,9 @@
+{
+  "Name": "Prairie King Read-only State Bridge",
+  "Author": "PrairieKing project",
+  "Version": "0.4.2",
+  "Description": "Read-only state provider for the local controller. Never presses keys or modifies saves.",
+  "UniqueID": "PrairieKing.ReadOnlyStateBridge",
+  "EntryDll": "PrairieKingStateBridge.dll",
+  "MinimumApiVersion": "4.5.2"
+}

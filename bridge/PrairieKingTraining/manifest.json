@@ -1,0 +1,9 @@
+{
+  "Name": "Prairie King Original Training",
+  "Author": "PrairieKing project",
+  "Version": "0.2.0",
+  "Description": "Explicit training-only reset and stepping of the original minigame. Requires a PKTraining farm.",
+  "UniqueID": "PrairieKing.OriginalTraining",
+  "EntryDll": "PrairieKingTraining.dll",
+  "MinimumApiVersion": "4.5.2"
+}

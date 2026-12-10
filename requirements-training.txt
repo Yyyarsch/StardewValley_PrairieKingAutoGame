@@ -1,0 +1,8 @@
+# Separate Windows/Linux Python 3.12 training environment; no GUI dependencies.
+# Never install automatically. Prefer a CPU PyTorch wheel for the 16GB local setup.
+# These compatible ranges must be resolved and checked when installation is authorized.
+numpy>=2.0,<3
+gymnasium>=1.0,<2
+stable-baselines3==2.9.2
+torch>=2.8,<3
+psutil>=6,<8

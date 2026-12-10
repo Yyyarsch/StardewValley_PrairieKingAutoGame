@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>PrairieKingStateBridge</AssemblyName>
+    <GamePath Condition="'$(GamePath)' == ''">$(STARDEW_GAME_PATH)</GamePath>
+    <SmapiPath Condition="'$(SmapiPath)' == ''">$(GamePath)</SmapiPath>
+  </PropertyGroup>
+  <Target Name="CheckGamePath" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(GamePath)/Stardew Valley.dll')" Text="Set GamePath to your Stardew Valley folder." />
+    <Error Condition="!Exists('$(SmapiPath)/StardewModdingAPI.dll')" Text="Set SmapiPath to the folder containing StardewModdingAPI.dll, or install SMAPI first." />
+  </Target>
+  <ItemGroup>
+    <Compile Include="../Shared/NativeSnapshot.cs" Link="NativeSnapshot.cs" />
+    <Compile Include="../Shared/RuleSnapshot.cs" Link="RuleSnapshot.cs" />
+    <Reference Include="StardewModdingAPI"><HintPath>$(SmapiPath)/StardewModdingAPI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SMAPI.Toolkit.CoreInterfaces"><HintPath>$(SmapiPath)/smapi-internal/SMAPI.Toolkit.CoreInterfaces.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Stardew Valley"><HintPath>$(GamePath)/Stardew Valley.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MonoGame.Framework"><HintPath>$(GamePath)/MonoGame.Framework.dll</HintPath><Private>false</Private></Reference>
+    <None Update="manifest.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

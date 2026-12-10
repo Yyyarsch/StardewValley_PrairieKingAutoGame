@@ -1,0 +1,6 @@
+# Developer-only dependencies for the Windows x64 single-file release.
+# End users do not install Python or any of these packages.
+-r requirements.txt
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+Pillow==13.0.0

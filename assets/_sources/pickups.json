@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "game_version_verified": "1.6.15.24356",
+  "scope": "All ordinary enemy drops: two coin types and nine item types, game kind 0..10. Excludes merchant upgrades and progression rewards -1..-3.",
+  "source_repository": "https://github.com/Keral06/a",
+  "source_commit": "668b53d0e2a6e737d9a3f97bd7c7688b34f1f629",
+  "notes": "Original 128x128 PNG files downloaded unchanged from the same repository as the existing sprite atlas. Type IDs statically checked against the installed game assembly; labels visually checked. Gameplay uses the read-only state bridge, not these images.",
+  "rights": "Game artwork belongs to its rights holders; no project code license is assigned. Check source rights before redistribution.",
+  "assets": [
+    {
+      "game_kind": 0,
+      "name": "1 Coin",
+      "path": "assets/coin/coin_1.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "180b5a2f480239e77c0b242449d7d65cf508f1fcd21b79751d97599b78420644",
+      "source_path": "images/sprites/Items/128x128_moneda1.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_moneda1.png"
+    },
+    {
+      "game_kind": 1,
+      "name": "5 Coin",
+      "path": "assets/coin/coin_5.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "2bd8c80a6c96c2e295ff8411b531c65ba94d2ac16465dc753fe866326de746a6",
+      "source_path": "images/sprites/Items/128x128_moneda_s.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_moneda_s.png"
+    },
+    {
+      "game_kind": 2,
+      "name": "Wagon Wheel",
+      "path": "assets/item/wagon_wheel.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "1b11cae5f7c3dd2c74c657d821c653ef8c9b07dfb86a0c8b5197ab439e894c1a",
+      "source_path": "images/sprites/Items/128x128_volante.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_volante.png"
+    },
+    {
+      "game_kind": 3,
+      "name": "Heavy Machine Gun",
+      "path": "assets/item/machine_gun.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "9ac4cdb9ad7d206672c7b47f45fa7fcb315b3d7949453a342f6cd8e0f204e4d5",
+      "source_path": "images/sprites/Items/128x128_mun.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_mun.png"
+    },
+    {
+      "game_kind": 4,
+      "name": "Screen Nuke",
+      "path": "assets/item/nuke.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "b94eee9a02fd173896dc05e8903f11eb6faf48bb9c67cb942e372939939d6a90",
+      "source_path": "images/sprites/Items/128x128_tumbacraneo.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_tumbacraneo.png"
+    },
+    {
+      "game_kind": 5,
+      "name": "Tombstone",
+      "path": "assets/item/tombstone.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "0c72870cc77f594627e16656d0bb34d3e9faaeddccf985adfa174c63a021ab71",
+      "source_path": "images/sprites/Items/128x128_tumba2.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_tumba2.png"
+    },
+    {
+      "game_kind": 6,
+      "name": "Coffee",
+      "path": "assets/item/coffee.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "fec691496f20455613f0458663487db25befbe69bccb82a22d98188fd826cea6",
+      "source_path": "images/sprites/Items/128x128_taza.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_taza.png"
+    },
+    {
+      "game_kind": 7,
+      "name": "Shotgun",
+      "path": "assets/item/shotgun.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "2639ec251110c1c1fcfe5966e1bae327dc5d0c046e95b14b9dbcd06095a8eec9",
+      "source_path": "images/sprites/Items/128x128_pistola.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_pistola.png"
+    },
+    {
+      "game_kind": 8,
+      "name": "1-Up",
+      "path": "assets/item/extra_life.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "64b96ef6eebb96cbbc090102a6213a6d3654602a2694cc71efcea8215d9f75d6",
+      "source_path": "images/sprites/Items/128x128_cabeza.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_cabeza.png"
+    },
+    {
+      "game_kind": 9,
+      "name": "Smoke Bomb",
+      "path": "assets/item/smoke_bomb.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "844d7e8578d4100132276a127f5ae2acd5af7f40bb86ac8235a5a98dd81521ea",
+      "source_path": "images/sprites/Items/128x128_cubo.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_cubo.png"
+    },
+    {
+      "game_kind": 10,
+      "name": "Sheriff Badge",
+      "path": "assets/item/sheriff_badge.png",
+      "width": 128,
+      "height": 128,
+      "sha256": "516e125cdc159ba19ee576f3716344a9bf49152965a7a9115e0165e19a0100e9",
+      "source_path": "images/sprites/Items/128x128_estrella.png",
+      "source_url": "https://raw.githubusercontent.com/Keral06/a/668b53d0e2a6e737d9a3f97bd7c7688b34f1f629/images/sprites/Items/128x128_estrella.png"
+    }
+  ]
+}
