@@ -3,12 +3,13 @@ param(
     [string]$Config = 'real_game',
     [string]$Resume = 'latest',
     [int]$Episodes = 10,
-    [int]$TopCheckpoints = 3,
+    [int]$TopCheckpoints = 1,
     [double]$StopDeathlessRate = 0.90,
     [double]$StopGoalRate = 1.00,
     [double]$StopPickupRate = 0.85,
     [double]$StopMaxGoalSeconds = 1250.0,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$InitFrom = ''
 )
 
 # Automated local pipeline: unit tests -> multi-round PPO training -> same-seed promotion & strict early graduation.
@@ -31,8 +32,8 @@ foreach ($target in $StepTargets) {
 if ($Episodes -lt 1 -or $Episodes -gt 100) { throw '-Episodes must be between 1 and 100.' }
 if ($TopCheckpoints -lt 1 -or $TopCheckpoints -gt 20) { throw '-TopCheckpoints must be between 1 and 20.' }
 
-$configPath = if ($Config -eq 'real_game') {
-    Join-Path $projectRoot 'src\prairieking_training\configs\real_game.json'
+$configPath = if ($Config -cin @('real_game', 'stage1_clear', 'stage2_deathless', 'stage3_polish')) {
+    Join-Path $projectRoot "src\prairieking_training\configs\$Config.json"
 } elseif ([System.IO.Path]::IsPathRooted($Config)) {
     $Config
 } else {
@@ -60,10 +61,11 @@ try {
         $target = $StepTargets[$round]
         $roundNumber = $round + 1
         $resumeMode = if ($round -eq 0) { $Resume } else { 'latest' }
-        $latestParts = @(if (Test-Path -LiteralPath $outputDir) {
-            Get-ChildItem -LiteralPath $outputDir -File -Filter 'latest.*' |
-                Where-Object { $_.Name -match '^latest(?:\.(?:pending|recovery))?\.(?:zip|json)$' }
+        $modelParts = @(if (Test-Path -LiteralPath $outputDir) {
+            Get-ChildItem -LiteralPath $outputDir -File |
+                Where-Object { $_.Name -match '^(latest|best_model)\.' }
         })
+        $latestParts = @($modelParts | Where-Object { $_.Name -match '^latest(?:\.(?:pending|recovery))?\.(?:zip|json)$' })
         if ($resumeMode -eq 'latest' -and $latestParts.Count -eq 0) {
             Write-Host '[Pipeline] No existing latest.zip found; switching Round 1 resume mode to auto.' -ForegroundColor Yellow
             $resumeMode = 'auto'
@@ -75,7 +77,11 @@ try {
         }
 
         Write-Host ("[Pipeline] === Round {0}/{1}: training to {2} steps (resume={3}) ===" -f $roundNumber, $StepTargets.Count, $target, $resumeMode) -ForegroundColor Cyan
-        & $pythonExe '.\src\prairieking_training\train.py' --config $Config --resume $resumeMode --timesteps $target
+        $trainArgs = @('--config', $Config, '--resume', $resumeMode, '--timesteps', $target)
+        if ($round -eq 0 -and $InitFrom -and $modelParts.Count -eq 0) {
+            $trainArgs += @('--init-from', $InitFrom)
+        }
+        & $pythonExe '.\src\prairieking_training\train.py' @trainArgs
         $trainExit = $LASTEXITCODE
         if ($trainExit -ne 0) {
             throw "Training failed in round $roundNumber (exit $trainExit)."
@@ -153,7 +159,8 @@ try {
             $promotedPath = $report.promotion.candidate
             $matched = @($report.checkpoints | Where-Object { $_.checkpoint -eq $promotedPath })
             if ($matched.Count -gt 0) { $activeMetrics = $matched[0].metrics }
-        } elseif ($report.reference.checkpoint -ne 'balanced_rules') {
+        } elseif ($report.reference.checkpoint -ne 'balanced_rules' -and
+                  $report.reference.checkpoint -ne $report.curriculum_reference.checkpoint) {
             $activeMetrics = $report.reference.metrics
         }
 

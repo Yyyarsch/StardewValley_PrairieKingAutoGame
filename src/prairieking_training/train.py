@@ -27,6 +27,7 @@ MIN_TIMESTEPS, MAX_TIMESTEPS = 10000, 10000000
 ARCHIVE_RETENTION_STEPS = 500000
 CHECKPOINT_SCHEMA = 4
 OPERATIONAL_SETTINGS = frozenset(("total_timesteps", "save_freq", "min_available_mb", "max_tree_rss_mb"))
+CONFIG_PROFILES = ("real_game", "stage1_clear", "stage2_deathless", "stage3_polish")
 
 
 def prepend_worker_pythonpath():
@@ -39,7 +40,7 @@ def prepend_worker_pythonpath():
 
 
 def load_config(value="real_game"):
-    path = Path(__file__).parent / "configs/real_game.json" if value == "real_game" else Path(value)
+    path = Path(__file__).parent / "configs" / f"{value}.json" if value in CONFIG_PROFILES else Path(value)
     if not path.is_file():
         raise ValueError("Only original-game training is supported. Old simulated profiles were removed.")
     config = json.loads(path.read_text(encoding="utf-8"))
@@ -198,6 +199,30 @@ def load_verified_model(path, document, **kwargs):
     if hashlib.sha256(data).hexdigest() != document["sha256"]:
         raise ValueError("Checkpoint changed after validation")
     return PPO.load(BytesIO(data), device="cpu", **kwargs)
+
+
+def read_transfer_source(path, config):
+    """Check actor compatibility independently of rewards and rollout worker count."""
+    import numpy as np
+    from prairieking_training.normalization import CLIP_OBS, CLIP_REWARD, EPSILON, read_stats
+
+    document = read_bundle(path)
+    source = document["config"]
+    if source["engine"] != config["engine"]:
+        raise ValueError("--init-from requires the same original game version and hash")
+    if source["net_arch"]["pi"] != config["net_arch"]["pi"]:
+        raise ValueError("--init-from requires the same actor net_arch['pi']")
+    stats = read_stats(path, document)
+    return document, {
+        **{key: stats[key] for key in ("obs_mean", "obs_var", "obs_count")},
+        "ret_mean": np.array(0.0, dtype=np.float64),
+        "ret_var": np.array(1.0, dtype=np.float64),
+        "ret_count": np.array(1e-4, dtype=np.float64),
+        "clip_obs": np.array(CLIP_OBS, dtype=np.float64),
+        "clip_reward": np.array(CLIP_REWARD, dtype=np.float64),
+        "epsilon": np.array(EPSILON, dtype=np.float64),
+        "gamma": np.array(config["gamma"], dtype=np.float64),
+    }
 
 
 def check_model_finite(model):
@@ -371,6 +396,9 @@ def main(argv=None, *, write_log=False):
     parser.add_argument("--config", default="real_game")
     parser.add_argument("--resume", nargs="?", const="latest", default="auto",
                         help="Use latest to recover an interrupted session, or pass a checkpoint path")
+    parser.add_argument("--init-from", type=Path, metavar="CHECKPOINT_ZIP",
+                        help="Initialize a fresh stage with a compatible actor and observation statistics, "
+                             "including when the worker count changes")
     parser.add_argument("--timesteps", type=int, help="Override the cumulative target for policy transitions")
     args = parser.parse_args(argv)
     try:
@@ -434,8 +462,19 @@ def run_training(args, config, output, parser):
     target = config["total_timesteps"] if args.timesteps is None else args.timesteps
     if not MIN_TIMESTEPS <= target <= MAX_TIMESTEPS:
         parser.error(f"--timesteps must be between {MIN_TIMESTEPS} and {MAX_TIMESTEPS}")
+    init_path = args.init_from
     try:
-        resume = resolve_resume(output, args.resume)
+        if init_path is not None:
+            if args.resume != "auto":
+                raise ValueError("--init-from cannot be combined with --resume other than auto")
+            if init_path.suffix.lower() != ".zip":
+                raise ValueError("--init-from expects a checkpoint ZIP")
+            if any(resolve_checkpoint(output, name) is not None for name in ("latest", "best_model")):
+                raise ValueError("--init-from requires an output directory without an existing checkpoint")
+            init_path = (PROJECT / init_path).resolve()
+            resume = None
+        else:
+            resume = resolve_resume(output, args.resume)
     except (ValueError, KeyError) as error:
         parser.error(str(error))
 
@@ -456,7 +495,11 @@ def run_training(args, config, output, parser):
         engines = probe_engines(config)
         config["engine"] = {key: engines[0][key] for key in ("game_sha256", "game_version")}
         resumed = read_bundle(resume, config) if resume else None
-        stats = read_stats(resume, resumed) if resumed else None
+        source_bundle = None
+        if init_path is not None:
+            source_bundle, stats = read_transfer_source(init_path, config)
+        else:
+            stats = read_stats(resume, resumed) if resumed else None
     except (OSError, ValueError, RuntimeError, KeyError, MemoryError) as error:
         print(f"[RL not started] {error}; check the original game ports and checkpoint", flush=True)
         return 2
@@ -584,12 +627,22 @@ def run_training(args, config, output, parser):
                         n_epochs=config["n_epochs"], learning_rate=schedule, gamma=config["gamma"],
                         gae_lambda=config["gae_lambda"], ent_coef=config["ent_coef"],
                         policy_kwargs={"net_arch": config["net_arch"]}, seed=seed, device="cpu", verbose=0)
-            with torch.no_grad():
-                bias = model.policy.action_net.bias
-                bias[TacticalAction.BALANCED] = 2.5
-                for tactic in TacticalAction:
-                    if tactic.use_now:
-                        bias[tactic] = -1.5
+            if source_bundle is not None:
+                source_model = load_verified_model(init_path, source_bundle)
+                model.policy.mlp_extractor.policy_net.load_state_dict(
+                    source_model.policy.mlp_extractor.policy_net.state_dict())
+                model.policy.action_net.load_state_dict(source_model.policy.action_net.state_dict())
+                del source_model
+                copy_checkpoint(init_path, run_dir / "start.zip")
+                print(f"[RL transfer] initialized actor + obs stats from {init_path} "
+                      f"(steps={source_bundle['num_timesteps']})", flush=True)
+            else:
+                with torch.no_grad():
+                    bias = model.policy.action_net.bias
+                    bias[TacticalAction.BALANCED] = 2.5
+                    for tactic in TacticalAction:
+                        if tactic.use_now:
+                            bias[tactic] = -1.5
         training_logger = configure(str(output), format_strings=[])
         model.set_logger(training_logger)
         callback = Progress()

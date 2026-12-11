@@ -21,9 +21,9 @@ namespace PrairieKingTraining;
 // command in a disposable PKTraining profile. Never emits OS keyboard input.
 public sealed class ModEntry : Mod
 {
-    private const int RequestsPerUpdate = 64;
-    private const double RequestBudgetMs = 12;
-    private const int PreviewFramesPerSecond = 30;
+    private const int RequestsPerUpdate = 256;
+    private const double RequestBudgetMs = 40;
+    private const int PreviewFramesPerSecond = 2;
     private const int FinalWave = 12;
 
     internal static ModEntry? Current;

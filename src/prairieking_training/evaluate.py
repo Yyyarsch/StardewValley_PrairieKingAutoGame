@@ -8,6 +8,11 @@ import sys
 
 EVALUATION_SEED = 2000000
 DEFAULT_EPISODES = 10
+CURRICULUM_REFERENCES = {
+    "curriculum_stage2_deathless": ("curriculum_stage1_clear", ("pre_final_boss_rate",)),
+    "curriculum_stage3_polish": ("curriculum_stage2_deathless",
+                                 ("pre_final_boss_rate", "deathless_pre_final_boss_rate")),
+}
 
 
 def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *, normalizer=None):
@@ -99,7 +104,9 @@ def compare_reports(previous, current):
     return comparison
 
 
-def promotion_reason(reference, candidate):
+def promotion_reason(reference, candidate, *, locked_metrics=()):
+    if any(candidate[key] < reference[key] for key in locked_metrics):
+        return None
     stall_rate = candidate.get("stall_rate", 0.0)
     reference_stall = reference.get("stall_rate", 0.0)
     if stall_rate > 0 and stall_rate >= reference_stall:
@@ -171,6 +178,8 @@ def main(argv=None):
     if args.port is not None:
         config = {**saved_config, "environment": {**saved_config["environment"], "ports": [args.port]}}
     output = selected = selected_document = selected_sha256 = None
+    previous_output = previous_champion = previous_document = None
+    locked_metrics = ()
     if args.promote:
         output = (PROJECT / saved_config["output"]).resolve()
         if not output.is_relative_to((PROJECT / "build/rl").resolve()):
@@ -181,6 +190,15 @@ def main(argv=None):
         if selected is not None:
             selected_document = read_bundle(selected, saved_config)
             selected_sha256 = selected_document["sha256"]
+        if output.name in CURRICULUM_REFERENCES:
+            previous_stage, locked_metrics = CURRICULUM_REFERENCES[output.name]
+            previous_output = PROJECT / "build/rl" / previous_stage
+            previous_champion = resolve_selected_model(previous_output)
+            if previous_champion is None:
+                parser.error(f"Promote a champion in {previous_stage} before promoting {output.name}")
+            previous_document = read_bundle(previous_champion)
+            if previous_document["config"]["engine"] != saved_config["engine"]:
+                parser.error("Curriculum champions must use the same original game version and hash")
     torch.set_num_threads(config["torch_threads"])
     guard = MemoryGuard(config)
     guard.check(force=True)
@@ -188,7 +206,7 @@ def main(argv=None):
     def evaluate_checkpoint(path, document):
         print(f"[RL evaluate] checkpoint={path}; steps={document['num_timesteps']}", file=sys.stderr, flush=True)
         stats = read_stats(path, document)
-        normalizer = make_normalizer(None, config["gamma"], stats, training=False)
+        normalizer = make_normalizer(None, document["config"]["gamma"], stats, training=False)
         model = load_verified_model(path, document)
         return evaluate(model, config, args.episodes, guard=guard, normalizer=normalizer)
 
@@ -200,24 +218,38 @@ def main(argv=None):
             entry["comparison_to_previous"] = compare_reports(results[-1]["metrics"], metrics)
         results.append(entry)
     result = {"checkpoints": results} if len(results) > 1 or args.promote else results[0]["metrics"]
-    if args.compare_baseline or (args.promote and selected is None):
+    if args.compare_baseline or (args.promote and selected is None and previous_champion is None):
         print("[RL evaluate] balanced rules", file=sys.stderr, flush=True)
         if len(results) == 1 and not args.promote:
             result = {"optimized": result}
         result["baseline"] = evaluate(None, config, args.episodes, guard=guard)
     if args.promote:
-        if selected is None:
-            reference = result["baseline"]
-        else:
+        stage_metrics = None
+        if previous_champion is not None:
+            stage_metrics = evaluate_checkpoint(previous_champion, previous_document)
+            result["curriculum_reference"] = {"checkpoint": str(previous_champion), "metrics": stage_metrics,
+                                              "locked_metrics": locked_metrics}
+        if selected is not None:
             reference = evaluate_checkpoint(selected, selected_document)
-        result["reference"] = {"checkpoint": str(selected) if selected else "balanced_rules", "metrics": reference}
+        else:
+            reference = stage_metrics if stage_metrics is not None else result["baseline"]
+        reference_path = selected or previous_champion
+        result["reference"] = {"checkpoint": str(reference_path) if reference_path else "balanced_rules",
+                               "metrics": reference}
         winner = None
+        winning_reason = None
         for index, entry in enumerate(results):
             metrics = entry["metrics"]
-            reason = promotion_reason(reference, metrics)
             entry["comparison_to_reference"] = compare_reports(reference, metrics)
-            if reason and (winner is None or promotion_reason(results[winner]["metrics"], metrics)):
+            if stage_metrics is not None:
+                entry["curriculum_regressions"] = [key for key in locked_metrics if metrics[key] < stage_metrics[key]]
+                if entry["curriculum_regressions"]:
+                    continue
+            reason = promotion_reason(reference, metrics, locked_metrics=locked_metrics)
+            if reason and (winner is None or promotion_reason(results[winner]["metrics"], metrics,
+                                                               locked_metrics=locked_metrics)):
                 winner = index
+                winning_reason = reason
         if winner is None:
             result["promotion"] = {"status": "kept", "checkpoint": result["reference"]["checkpoint"]}
             if selected is not None:
@@ -236,6 +268,10 @@ def main(argv=None):
                     result["promotion"]["export_repaired"] = True
         else:
             entry = results[winner]
+            if previous_champion is not None:
+                predecessor = resolve_selected_model(previous_output)
+                if predecessor is None or read_bundle(predecessor)["sha256"] != previous_document["sha256"]:
+                    raise ValueError("Previous curriculum champion changed during evaluation; run the comparison again")
             incumbent = resolve_selected_model(output)
             incumbent_sha256 = read_bundle(incumbent, saved_config)["sha256"] if incumbent else None
             if incumbent_sha256 != selected_sha256:
@@ -245,8 +281,8 @@ def main(argv=None):
                 raise ValueError("Candidate changed during evaluation; run the comparison again")
             report = {"selection": SURVIVAL_SELECTION, "metrics": entry["metrics"],
                       "reference": reference, "comparison": entry["comparison_to_reference"],
-                      "criterion": promotion_reason(reference, entry["metrics"]),
-                      "candidate_sha256": document["sha256"], "reference_sha256": selected_sha256}
+                      "criterion": winning_reason, "candidate_sha256": document["sha256"],
+                      "reference_sha256": selected_sha256 or (previous_document["sha256"] if previous_document else None)}
             model = load_verified_model(args.models[winner], document)
             promotion_config = {**document["config"], "output": saved_config["output"]}
             save_model(model, output, "best_model", promotion_config, report=report, publish=True,

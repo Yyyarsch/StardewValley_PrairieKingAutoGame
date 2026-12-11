@@ -53,6 +53,59 @@ class StartupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "n_envs"):
                 load_config(str(path))
 
+    def test_curriculum_profiles_share_schema_and_stage_settings(self):
+        base, _ = load_config()
+        stages = (
+            ("stage1_clear", .0003, .00003, .005, [100, 100, 20, 12, 2, -8, -50, .008, .01, .45, -.15, .18, -.02, 0, -.03]),
+            ("stage2_deathless", .00015, .00002, .005, [80, 80, 60, 10, 10, -16, -40, .006, .01, .35, -.15, .10, -.01, 0, -.03]),
+            ("stage3_polish", .00005, .00001, .003, [80, 80, 60, 10, 10, -16, -40, .006, .01, .60, -.25, .12, -.02, 0, -.06]),
+        )
+        reward_keys = ("victory", "pre_final_boss", "deathless_bonus", "stage_cleared", "stage_deathless_bonus",
+                       "life_lost", "game_over", "damage_dealt", "kills", "items_picked", "missed_items",
+                       "coin_value", "missed_coin_value", "items_used", "seconds")
+        for name, lr, end, entropy, rewards in stages:
+            with self.subTest(profile=name):
+                config, output = load_config(name)
+                self.assertEqual(output.name, "curriculum_" + name)
+                self.assertEqual(config, {**base, "output": "build/rl/curriculum_" + name, "n_envs": 2,
+                                          "environment": {**base["environment"], "ports": [17400, 17401]},
+                                          "learning_rate": lr, "learning_rate_end": end, "ent_coef": entropy,
+                                          "rewards": dict(zip(reward_keys, rewards))})
+
+    def test_transfer_refuses_explicit_resume_or_existing_target_checkpoint(self):
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
+            output = Path(directory)
+            config, _ = load_config("stage2_deathless")
+            with patch("prairieking_training.train.load_config", return_value=(config, output)):
+                with self.assertRaises(SystemExit) as explicit:
+                    main(["--init-from", "source.zip", "--resume", "latest"])
+                self.assertEqual(explicit.exception.code, 2)
+                self.assertIn("cannot be combined", errors.getvalue())
+                for name in ("latest.pending.zip", "best_model.recovery.zip"):
+                    archive = output / name
+                    archive.write_bytes(b"valid pair fixture")
+                    document = archive.with_suffix(".json")
+                    document.write_text(json.dumps({"sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}),
+                                        encoding="utf-8")
+                    with self.assertRaises(SystemExit) as existing:
+                        main(["--init-from", "source.zip"])
+                    self.assertEqual(existing.exception.code, 2)
+                    self.assertIn("without an existing checkpoint", errors.getvalue())
+                    self.assertEqual(archive.read_bytes(), b"valid pair fixture")
+                    archive.unlink()
+                    document.unlink()
+
+    def test_transfer_refuses_changed_actor_architecture_or_engine(self):
+        from prairieking_training.train import read_transfer_source
+
+        config, _ = load_config("stage2_deathless")
+        config["engine"] = {"game_sha256": "a" * 64, "game_version": "fixture"}
+        for changes, message in (({"net_arch": {"pi": [64, 64], "vf": [256, 256]}}, "actor net_arch"),
+                                 ({"engine": {**config["engine"], "game_version": "other"}}, "game version")):
+            with patch("prairieking_training.train.read_bundle", return_value={"config": {**config, **changes}}):
+                with self.assertRaisesRegex(ValueError, message):
+                    read_transfer_source(Path("source.zip"), config)
+
     def test_invalid_reward_sign_nonfinite_value_and_item_use_bonus_are_rejected(self):
         config, _ = load_config()
         with TemporaryDirectory() as directory:
@@ -133,6 +186,9 @@ class TrainingFlowTests(unittest.TestCase):
     def test_resume_restores_optimizer_entry_point_and_normalization(self):
         self.run_fixture("resume")
 
+    def test_transfer_preserves_only_actor_and_observation_statistics_across_worker_counts(self):
+        self.run_fixture("transfer")
+
     def test_optimizer_interrupt_preserves_last_completed_checkpoint(self):
         self.run_fixture("interrupt")
 
@@ -141,9 +197,13 @@ class TrainingFlowTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory, ExitStack() as stack:
             output = Path(directory)
-            config, _ = load_config()
+            config, _ = load_config("stage2_deathless" if mode == "transfer" else "real_game")
             config["save_freq"] = 10000
+            rollout_size = config["n_steps"] * config["n_envs"]
             engine = {"instance": "original-fixture", "pid": 1, "game_sha256": "a" * 64, "game_version": "fixture"}
+            engines = [engine]
+            if config["n_envs"] == 2:
+                engines.append(dict(engine, instance="original-fixture-two", pid=2))
             normalization = norm_fixture(config["gamma"], .25)
             initial = 8192 if mode == "resume" else 0
             model = Mock(num_timesteps=initial, _n_updates=4 if initial else 0)
@@ -151,23 +211,41 @@ class TrainingFlowTests(unittest.TestCase):
             vector = Mock()
             ppo = Mock(return_value=model)
             ppo.load.return_value = model
+            init_path = (output / "source.zip").resolve()
+            source_model = Mock(num_timesteps=98765, _n_updates=60)
+            source_config, _ = load_config("stage1_clear")
+            source_config["n_envs"] = 1
+            source_config["environment"]["ports"] = [17400]
+            source_config["engine"] = {key: engine[key] for key in ("game_sha256", "game_version")}
+            source_config["net_arch"]["vf"] = [64]
+            source_config["gamma"] = .99
+            source_document = {"config": source_config, "num_timesteps": source_model.num_timesteps}
+            source_stats = norm_fixture(source_config["gamma"], -.5)
+            source_stats["ret_mean"][()] = 23
+            source_stats["ret_var"][()] = 42
+            source_stats["ret_count"][()] = 200
+            if mode == "transfer":
+                ppo.load.return_value = source_model
+            counters_at_start = []
             attempts = 0
 
             def learn(total, *, callback, **kwargs):
                 nonlocal attempts
+                if mode == "transfer":
+                    counters_at_start.append((model.num_timesteps, model._n_updates))
                 self.assertFalse(kwargs["reset_num_timesteps"])
                 self.assertEqual(total + model.num_timesteps, 12288)
-                for _ in range(total // 2048):
+                for _ in range(total // rollout_size):
                     attempts += 1
                     callback._on_rollout_start()
                     if attempts == 2 and mode == "stall":
                         model.num_timesteps += 25
                         raise NavigationStalled("fixture navigation stall")
-                    model.num_timesteps += 2048
+                    model.num_timesteps += rollout_size
                     callback.num_timesteps = model.num_timesteps
                     checkpoint = {"terminal_reason": "game_over", "victory": 0, "levels": [[0, 1]],
                                   "life_lost": 1, "seconds": 5.0, "r": -30, "item_pickup_rate": .75}
-                    callback.locals = {"infos": [{"episode": checkpoint}, {}]}
+                    callback.locals = {"infos": [{"episode": checkpoint}] + [{} for _ in engines[1:]]}
                     callback._on_step()
                     callback._on_rollout_end()
                     if attempts == 2 and mode == "interrupt":
@@ -182,17 +260,19 @@ class TrainingFlowTests(unittest.TestCase):
                     return_value=SimpleNamespace(name_to_value={
                         "train/entropy_loss": -1.23456789, "train/explained_variance": .123456789,
                         "train/approx_kl": .0123456789})))}))
-            stack.enter_context(patch.object(train, "probe_engines", return_value=[engine]))
+            stack.enter_context(patch.object(train, "probe_engines", return_value=engines))
             stack.enter_context(patch.object(train, "load_config", return_value=(config, output)))
-            stack.enter_context(patch.object(train, "make_vector", return_value=vector))
+            make_vector = stack.enter_context(patch.object(train, "make_vector", return_value=vector))
             stack.enter_context(patch.object(train, "resolve_resume",
                                             return_value=output / "latest.zip" if initial else None))
-            stack.enter_context(patch.object(train, "read_bundle",
-                                            return_value={"num_timesteps": initial, "ppo_updates": model._n_updates}))
+            read = stack.enter_context(patch.object(train, "read_bundle",
+                return_value=source_document if mode == "transfer"
+                else {"num_timesteps": initial, "ppo_updates": model._n_updates}))
             stack.enter_context(patch.object(train, "load_verified_model", side_effect=ppo.load))
             stack.enter_context(patch("prairieking_training.memory.MemoryGuard",
                                       return_value=Mock(**{"describe.return_value": "fixture"})))
-            stack.enter_context(patch("prairieking_training.normalization.read_stats", return_value=normalization))
+            stack.enter_context(patch("prairieking_training.normalization.read_stats",
+                                      return_value=source_stats if mode == "transfer" else normalization))
             make = stack.enter_context(patch("prairieking_training.normalization.make_normalizer", return_value=vector))
             stack.enter_context(patch("prairieking_training.normalization.snapshot", return_value=normalization))
             restore = stack.enter_context(patch("prairieking_training.normalization.set_stats"))
@@ -202,7 +282,10 @@ class TrainingFlowTests(unittest.TestCase):
             archive = stack.enter_context(patch.object(train, "copy_checkpoint"))
             console = stack.enter_context(redirect_stdout(StringIO()))
 
-            self.assertEqual(main(["--timesteps", "11500"]), 0)
+            arguments = ["--timesteps", "11500"]
+            if mode == "transfer":
+                arguments += ["--init-from", str(init_path)]
+            self.assertEqual(main(arguments), 0)
             self.assertIn("'train/entropy_loss': -1.234568", console.getvalue())
             self.assertIn("'train/explained_variance': 0.123457", console.getvalue())
             self.assertIn("'train/approx_kl': 0.012346", console.getvalue())
@@ -210,6 +293,33 @@ class TrainingFlowTests(unittest.TestCase):
                 self.assertIs(ppo.load.call_args.kwargs["env"], vector)
                 self.assertIs(make.call_args.args[2], normalization)
                 self.assertEqual(archive.call_args_list[0].args[1].name, "start.zip")
+            elif mode == "transfer":
+                self.assertEqual(counters_at_start, [(0, 0)])
+                self.assertEqual((source_config["n_envs"], config["n_envs"]), (1, 2))
+                self.assertNotEqual(source_config["rewards"], config["rewards"])
+                self.assertEqual(make_vector.call_args.args[:2], (config, engines))
+                read.assert_called_once_with(init_path)
+                ppo.load.assert_called_once_with(init_path, source_document)
+                model.policy.mlp_extractor.policy_net.load_state_dict.assert_called_once_with(
+                    source_model.policy.mlp_extractor.policy_net.state_dict.return_value)
+                model.policy.action_net.load_state_dict.assert_called_once_with(
+                    source_model.policy.action_net.state_dict.return_value)
+                model.policy.mlp_extractor.value_net.load_state_dict.assert_not_called()
+                model.policy.value_net.load_state_dict.assert_not_called()
+                model.policy.optimizer.load_state_dict.assert_not_called()
+                self.assertEqual(model.policy.action_net.bias, [0.0] * 8)
+                self.assertEqual(ppo.call_args.kwargs["policy_kwargs"]["net_arch"], config["net_arch"])
+                stats = make.call_args.args[2]
+                for key in ("obs_mean", "obs_var", "obs_count"):
+                    self.assertTrue((stats[key] == source_stats[key]).all())
+                self.assertEqual(tuple(float(stats[key]) for key in ("ret_mean", "ret_var", "ret_count")),
+                                 (0.0, 1.0, 1e-4))
+                self.assertEqual(float(stats["gamma"]), config["gamma"])
+                self.assertEqual(float(source_stats["ret_mean"]), 23.0)
+                self.assertEqual(archive.call_args_list[0].args[0], init_path)
+                self.assertEqual(archive.call_args_list[0].args[1].name, "start.zip")
+                self.assertIn(f"[RL transfer] initialized actor + obs stats from {init_path} (steps=98765)",
+                              console.getvalue())
             else:
                 self.assertEqual(ppo.call_args.kwargs["n_steps"], 2048)
                 self.assertEqual(ppo.call_args.kwargs["gae_lambda"], .95)
@@ -221,9 +331,12 @@ class TrainingFlowTests(unittest.TestCase):
             else:
                 self.assertEqual(model.num_timesteps, 12288)
                 self.assertEqual(archive.call_args.args[1].name, "step_012288.zip")
-                self.assertEqual(saved_steps, [10240, 12288] if initial else [2048, 10240, 12288])
+                if mode == "transfer":
+                    self.assertEqual(saved_steps, [4096, 12288])
+                else:
+                    self.assertEqual(saved_steps, [10240, 12288] if initial else [2048, 10240, 12288])
                 entries = [json.loads(line) for line in (output / "episodes.jsonl").read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(len(entries), 2 if initial else 6)
+                self.assertEqual(len(entries), (12288 - initial) // rollout_size)
                 self.assertEqual(entries[-1]["progress"]["reached_stages"], 2)
                 self.assertEqual(restore.call_count, 2 if mode == "stall" else 1)
             vector.close.assert_called_once()
@@ -273,6 +386,54 @@ def norm_fixture(gamma, mean=0.0):
 
 
 class CheckpointRecoveryTests(unittest.TestCase):
+    def test_curriculum_promotion_enforces_previous_stage_rates(self):
+        from prairieking_training import evaluate as evaluation
+
+        reference = {"deathless_pre_final_boss_rate": .8, "pre_final_boss_rate": .9, "stall_rate": 0.0,
+                     "mean_stages_reached": 13.0, "mean_lives_lost": 1.0, "mean_return": 5.0,
+                     "item_pickup_rate": .5, "goal_seconds_by_seed": {2000000: 100.0}}
+        cases = (
+            ("stage1_clear", "stage2_deathless", {"pre_final_boss_rate": .8, "deathless_pre_final_boss_rate": .9},
+             ["pre_final_boss_rate"]),
+            ("stage2_deathless", "stage3_polish", {"pre_final_boss_rate": 1.0, "deathless_pre_final_boss_rate": .7},
+             ["deathless_pre_final_boss_rate"]),
+            ("stage2_deathless", "stage3_polish", {"item_pickup_rate": .6}, []),
+        )
+        for previous, current, changes, regressions in cases:
+            with self.subTest(stage=current, changes=changes), ExitStack() as stack:
+                predecessor_config, previous_output = load_config(previous)
+                config, output = load_config(current)
+                predecessor_config["engine"] = config["engine"] = {"game_version": "fixture"}
+                predecessor_config["gamma"] = .99
+                candidate, champion = output / "latest.zip", previous_output / "best_model.zip"
+                documents = {
+                    path: {"config": settings, "training_contract": {}, "num_timesteps": 2048,
+                           "ppo_updates": 4, "sha256": path.name}
+                    for path, settings in ((candidate, config), (champion, predecessor_config))
+                }
+                stack.enter_context(patch.dict(sys.modules, {"torch": SimpleNamespace(set_num_threads=Mock())}))
+                stack.enter_context(patch("prairieking_training.train.read_bundle",
+                                          side_effect=lambda path, *_: documents[path]))
+                stack.enter_context(patch("prairieking_training.train.resolve_selected_model",
+                                          side_effect=lambda directory: champion if directory == previous_output else None))
+                stack.enter_context(patch("prairieking_training.train.load_verified_model"))
+                stack.enter_context(patch("prairieking_training.memory.MemoryGuard"))
+                stack.enter_context(patch("prairieking_training.normalization.read_stats"))
+                freeze = stack.enter_context(patch("prairieking_training.normalization.make_normalizer"))
+                stack.enter_context(patch.object(evaluation, "evaluate", side_effect=[{**reference, **changes}, reference]))
+                save = stack.enter_context(patch("prairieking_training.train.save_model"))
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+                self.assertEqual(evaluation.main([str(candidate), "--promote", "--episodes", "10"]), 0)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(freeze.call_args_list[1].args[1], predecessor_config["gamma"])
+                self.assertEqual(result["curriculum_reference"]["checkpoint"], str(champion))
+                self.assertEqual(result["checkpoints"][0]["curriculum_regressions"], regressions)
+                if regressions:
+                    save.assert_not_called()
+                else:
+                    save.assert_called_once()
+                    self.assertEqual(result["promotion"]["criterion"], "item_pickup_rate")
+
     def test_default_evaluation_replays_ten_seeds_with_frozen_observations(self):
         import numpy as np
         from prairieking_training.evaluate import EVALUATION_SEED, evaluate
