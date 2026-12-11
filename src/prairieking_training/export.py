@@ -43,6 +43,14 @@ def export_actor(model, output, bundle, normalization):
     output.mkdir(parents=True, exist_ok=True)
     pending = output / ".policy.pending.npz"
     manifest = pending.with_suffix(".json")
+    published = output / "policy.npz"
+    published_manifest = published.with_suffix(".json")
+    if not pending.exists() and manifest.is_file() and published.is_file():
+        # A previous export may have moved the verified weights before its manifest.
+        staged_document = json.loads(manifest.read_text(encoding="utf-8"))
+        if (staged_document.get("export_action_agreement_samples") == 32
+                and hashlib.sha256(published.read_bytes()).hexdigest() == staged_document.get("sha256")):
+            os.replace(manifest, published_manifest)
     if pending.exists() or manifest.exists():
         raise ValueError("Another export is pending; preserve its files before retrying")
     created = []
@@ -68,8 +76,8 @@ def export_actor(model, output, bundle, normalization):
             raise ValueError("Actor export differs from PPO; nothing published")
         document["export_action_agreement_samples"] = 32
         manifest.write_text(json.dumps(document, indent=2), encoding="utf-8")
-        os.replace(pending, output / "policy.npz")
-        os.replace(manifest, output / "policy.json")
+        os.replace(pending, published)
+        os.replace(manifest, published_manifest)
         print(f"[RL export] {output / 'policy.npz'} + policy.json; original actor only", flush=True)
     finally:
         for path in created:

@@ -1,6 +1,7 @@
 """Process-tree memory protection and Linux cgroup budget reading."""
 
 from pathlib import Path, PurePosixPath
+import gc
 import re
 import sys
 import time
@@ -91,17 +92,29 @@ def cgroup_memory():
 class MemoryGuard:
     """Best-effort process-tree guard, not a hard operating-system memory limit."""
 
+    low_available_limit = 6
+    low_available_strikes = 0
+
     def __init__(self, config):
         import psutil
         self.psutil = psutil
         self.root = psutil.Process()
         self.max_rss = config["max_tree_rss_mb"]
         self.min_available = config["min_available_mb"]
+        self.low_available_strikes = 0
         self.last_check = 0.0
         self.rss_mb = self.available_mb = 0.0
         self.host_available_mb = 0.0
         self.container_limit_mb = None
         self.memory_source = "host"
+
+    def _refresh_available(self):
+        self.host_available_mb = self.psutil.virtual_memory().available / 1024 ** 2
+        budgets = cgroup_memory()
+        self.available_mb = min([self.host_available_mb]
+                                + [max(0, limit - used) / 1024 ** 2 for limit, used, _ in budgets])
+        self.container_limit_mb = min((limit / 1024 ** 2 for limit, _, _ in budgets), default=None)
+        self.memory_source = "host" + "".join("+cgroup-" + version for version in sorted({v for _, _, v in budgets}))
 
     def check(self, force=False):
         now = time.monotonic()
@@ -115,17 +128,20 @@ class MemoryGuard:
             except self.psutil.NoSuchProcess:
                 continue
         self.rss_mb = rss / 1024 ** 2
-        self.host_available_mb = self.psutil.virtual_memory().available / 1024 ** 2
-        budgets = cgroup_memory()
-        self.available_mb = min([self.host_available_mb]
-                                + [max(0, limit - used) / 1024 ** 2 for limit, used, _ in budgets])
-        self.container_limit_mb = min((limit / 1024 ** 2 for limit, _, _ in budgets), default=None)
-        self.memory_source = "host" + "".join("+cgroup-" + version for version in sorted({v for _, _, v in budgets}))
+        self._refresh_available()
         reasons = []
         if self.rss_mb >= self.max_rss:
             reasons.append("process tree reached its configured memory limit")
-        if self.available_mb < self.min_available:
-            reasons.append("system available memory is below the configured minimum")
+        elif not force and self.low_available_strikes == 0 and self.available_mb < self.min_available:
+            gc.collect()
+            self._refresh_available()
+        if self.available_mb >= self.min_available:
+            self.low_available_strikes = 0
+        else:
+            if not force:
+                self.low_available_strikes += 1
+            if force or self.low_available_strikes >= self.low_available_limit:
+                reasons.append("system available memory is below the configured minimum")
         if reasons:
             raise MemoryError(
                 f"memory guard: {'; '.join(reasons)}; "

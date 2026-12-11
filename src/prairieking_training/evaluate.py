@@ -25,6 +25,7 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
         if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
             raise ValueError("Evaluation must use the original game version recorded in the checkpoints")
         for index in range(episodes):
+            print(f"[RL evaluate] episode={index + 1}/{episodes}; seed={seed + index}", file=sys.stderr, flush=True)
             observation, _ = env.reset(seed=seed + index)
             while True:
                 if guard is not None:
@@ -35,7 +36,10 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
                 if truncated:
                     raise RuntimeError("Cannot compare an incomplete original game")
                 if terminated:
-                    reports.append(info["episode"])
+                    episode = info["episode"]
+                    if episode["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or episode["victory"]:
+                        raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
+                    reports.append(episode)
                     break
     finally:
         env.close()
@@ -118,7 +122,8 @@ def main(argv=None):
         parser.error("--episodes must be between 1 and 100")
     import torch
     from prairieking import SURVIVAL_SELECTION
-    from prairieking_training.train import PROJECT, load_verified_model, read_bundle, resolve_selected_model, save_model
+    from prairieking_training.train import (PROJECT, load_verified_model, matching_pair, read_bundle,
+                                           resolve_selected_model, save_model)
     from prairieking_training.memory import MemoryGuard
     from prairieking_training.normalization import make_normalizer, read_stats
     documents = [read_bundle(path) for path in args.models]
@@ -145,6 +150,7 @@ def main(argv=None):
     guard.check(force=True)
 
     def evaluate_checkpoint(path, document):
+        print(f"[RL evaluate] checkpoint={path}; steps={document['num_timesteps']}", file=sys.stderr, flush=True)
         stats = read_stats(path, document)
         normalizer = make_normalizer(None, config["gamma"], stats, training=False)
         model = load_verified_model(path, document)
@@ -159,6 +165,7 @@ def main(argv=None):
         results.append(entry)
     result = {"checkpoints": results} if len(results) > 1 or args.promote else results[0]["metrics"]
     if args.compare_baseline or (args.promote and selected is None):
+        print("[RL evaluate] balanced rules", file=sys.stderr, flush=True)
         if len(results) == 1 and not args.promote:
             result = {"optimized": result}
         result["baseline"] = evaluate(None, config, args.episodes, guard=guard)
@@ -177,6 +184,20 @@ def main(argv=None):
                 winner = index
         if winner is None:
             result["promotion"] = {"status": "kept", "checkpoint": result["reference"]["checkpoint"]}
+            if selected is not None:
+                policy = output / "policy.npz"
+                export_current = False
+                if matching_pair(policy):
+                    manifest = json.loads(policy.with_suffix(".json").read_text(encoding="utf-8"))
+                    export_current = manifest.get("source_sha256") == selected_sha256
+                if not export_current:
+                    from prairieking_training.export import export_actor
+                    incumbent = resolve_selected_model(output)
+                    if incumbent is None or read_bundle(incumbent, saved_config)["sha256"] != selected_sha256:
+                        raise ValueError("Selected model changed during evaluation; run the comparison again")
+                    model = load_verified_model(incumbent, selected_document)
+                    export_actor(model, output, selected_document, read_stats(incumbent, selected_document))
+                    result["promotion"]["export_repaired"] = True
         else:
             entry = results[winner]
             incumbent = resolve_selected_model(output)
@@ -191,7 +212,8 @@ def main(argv=None):
                       "criterion": promotion_reason(reference, entry["metrics"]),
                       "candidate_sha256": document["sha256"], "reference_sha256": selected_sha256}
             model = load_verified_model(args.models[winner], document)
-            save_model(model, output, "best_model", saved_config, report=report, publish=True,
+            promotion_config = {**document["config"], "output": saved_config["output"]}
+            save_model(model, output, "best_model", promotion_config, report=report, publish=True,
                        normalization=read_stats(args.models[winner], document))
             result["promotion"] = {"status": "promoted", "candidate": entry["checkpoint"],
                                    "checkpoint": str(output / "best_model.zip"), "criterion": report["criterion"]}

@@ -208,6 +208,41 @@ class ShootingTests(unittest.TestCase):
         self.assertIsNotNone(second)
         self.assertNotEqual(second, first)
 
+    def test_detour_into_new_cell_keeps_firing_goal_without_crediting_revisits(self):
+        state = self.blocked_state()
+        policy = RulePolicy()
+        policy.run_key = state.run_key
+        policy.target_id = policy.firing_target = state.enemies[0].identifier
+        policy.firing_goal = (120, 456)
+        policy.goal_closest, policy.goal_stalled = 48, 19
+        policy.firing_route_cells.add((2, 8))
+        # Moving around cover enters (2, 7), farther from the final firing point.
+        policy.choose(state, age=0)
+        self.assertEqual(policy.firing_goal, (120, 456))
+        self.assertEqual(policy.goal_stalled, 0)
+        policy.choose(state, age=0)
+        self.assertEqual(policy.goal_stalled, 1)
+
+    def test_arrived_firing_point_without_clear_shot_is_excluded_on_replan(self):
+        state = self.blocked_state()
+        policy = RulePolicy()
+        policy.run_key = state.run_key
+        policy.target_id = policy.firing_target = state.enemies[0].identifier
+        goal = (120, 360)
+        state = replace(state, player=replace(state.player, box=Box(108, 340, 24, 24)),
+                        combat=replace(state.combat, sprite_y=340))
+        policy.firing_goal = goal
+        self.assertFalse(solutions(state)[0].hit)
+        action = policy.choose(state, age=0)
+        self.assertIs(action.move, Direction.DOWN)  # 8px remains, one 9px command gets closer.
+        self.assertEqual(policy.firing_goal, goal)
+        state = replace(state, player=replace(state.player, box=Box(108, 349, 24, 24)),
+                        combat=replace(state.combat, sprite_y=349))
+        policy.choose(state, age=0)
+        self.assertIn(goal, policy.blocked_firing_goals)
+        self.assertIsNotNone(policy.firing_goal)
+        self.assertNotEqual(policy.firing_goal, goal)
+
     def test_stalled_and_overshooting_firing_route_blacklists_failed_goal(self):
         base = self.blocked_state()
         target = Track(6, "enemy", Box(528, 384, 48, 48), 1, health=5)

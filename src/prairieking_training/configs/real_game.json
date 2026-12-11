@@ -17,7 +17,7 @@
   "torch_threads": 2,
   "save_freq": 50000,
   "max_tree_rss_mb": 3072,
-  "min_available_mb": 1024,
+  "min_available_mb": 512,
   "output": "build/rl/original_tactical_ppo_v2",
   "startup": {"resume": "auto"},
   "environment": {"ports": [17400], "action_repeat": 3, "max_steps": 0, "timeout": 30,

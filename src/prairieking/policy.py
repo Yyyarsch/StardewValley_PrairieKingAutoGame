@@ -5,7 +5,7 @@ import time
 from dataclasses import replace
 
 from .state import Action, Box, Direction, Pickup, Scene, TacticalAction, TacticalContext, TacticalDecision, Track
-from .navigation import ShopDecision, exit_action, firing_destination
+from .navigation import SHOP_CONTACT, ShopDecision, exit_action, firing_destination
 from .ballistics import alignment_error, overlap_time, solutions
 
 
@@ -17,16 +17,17 @@ class RulePolicy:
             raise ValueError("Prediction horizon must be in (0, 1]")
         self.move_speed = move_speed
         self.horizon = horizon
-        self.target_id = None
-        self.keep_until = 0.0
         self.run_key = None
-        self.firing_goal = None
-        self.firing_target = None
-        self.next_firing_search = 0.0
         self._reset_recovery()
         self.shop = ShopDecision()
 
     def _reset_recovery(self):
+        self._reset_battle_recovery()
+        self._reset_exit_recovery()
+
+    def _reset_battle_recovery(self):
+        self.target_id = self.firing_goal = self.firing_target = None
+        self.keep_until = self.next_firing_search = 0.0
         self.idle_decisions = 0
         self.last_position = self.previous_distinct_position = None
         self.enemy_health = {}
@@ -34,8 +35,76 @@ class RulePolicy:
         self.escape_steps = 0
         self.last_move = Direction.STOP
         self.blocked_firing_goals = set()
+        self.firing_route_cells = set()
         self.goal_closest = math.inf
         self.goal_stalled = 0
+
+    def _reset_exit_recovery(self):
+        self.exit_anchor = self.exit_last_position = None
+        self.exit_travel_x = self.exit_travel_y = 0.0
+        self.exit_escape_order = None
+        self.exit_last_move = self.exit_escape_move = Direction.STOP
+        self.exit_stuck_steps = self.exit_escape_steps = self.exit_escape_index = 0
+
+    def _recover_exit(self, state, action, command_seconds, progression=(), safe_move=None):
+        if action.reason.endswith(SHOP_CONTACT):
+            self._reset_exit_recovery()
+            return action
+
+        box = state.player.box
+        position = box.center
+        if self.exit_anchor is None or math.dist(position, self.exit_anchor) >= 24:
+            self._reset_exit_recovery()
+            self.exit_anchor = position
+        elif self.exit_last_move is not Direction.STOP or "follow exit" in action.reason:
+            self.exit_stuck_steps = min(self.exit_stuck_steps + 1, 6)
+            self.exit_travel_x += abs(position[0] - self.exit_last_position[0])
+            self.exit_travel_y += abs(position[1] - self.exit_last_position[1])
+        else:
+            self.exit_stuck_steps = 0
+
+        speed = state.combat.move_speed if state.combat is not None else self.move_speed
+        distance = speed * command_seconds
+
+        def can_escape(direction):
+            if safe_move is not None and not safe_move(direction):
+                return False
+            dx, dy = direction.value
+            x, y = box.x + dx * distance, box.y + dy * distance
+            return not any(min(box.x, x) < p.x + p.width and max(box.x, x) + box.width > p.x
+                           and min(box.y, y) < p.y + p.height and max(box.y, y) + box.height > p.y
+                           for p in progression)
+
+        if self.exit_escape_steps and not can_escape(self.exit_escape_move):
+            self.exit_escape_steps = 0
+        if self.exit_stuck_steps >= 6 and not self.exit_escape_steps:
+            stationary = math.dist(position, self.exit_last_position) < 1
+            if self.exit_escape_order is None:
+                # Try crossing the repeated path first. Keep the order through blocked retries.
+                if self.exit_travel_y > self.exit_travel_x + 1:
+                    self.exit_escape_order = (Direction.LEFT, Direction.RIGHT, Direction.DOWN, Direction.UP)
+                elif self.exit_travel_x > self.exit_travel_y + 1:
+                    self.exit_escape_order = (Direction.DOWN, Direction.UP, Direction.LEFT, Direction.RIGHT)
+                else:
+                    self.exit_escape_order = (Direction.DOWN, Direction.LEFT, Direction.RIGHT, Direction.UP)
+            directions = self.exit_escape_order
+            for offset in range(len(directions)):
+                index = (self.exit_escape_index + offset) % len(directions)
+                direction = directions[index]
+                if (stationary and direction is self.exit_last_move) or not can_escape(direction):
+                    continue
+                self.exit_escape_move = direction
+                self.exit_escape_steps = 6
+                self.exit_escape_index = (index + 1) % len(directions)
+                self.exit_stuck_steps = 0
+                break
+        if self.exit_escape_steps:
+            self.exit_escape_steps -= 1
+            action = replace(action, move=self.exit_escape_move, valid_for=command_seconds,
+                             reason=f"exit recovery {self.exit_escape_move.name.lower()}; {action.reason}")
+
+        self.exit_last_position, self.exit_last_move = position, action.move
+        return action
 
     def choose(self, state, *, age=None, command_seconds=.05, tactic=None):
         return self.plan(state, age=age, command_seconds=command_seconds).action_for(tactic)
@@ -44,8 +113,13 @@ class RulePolicy:
         if not math.isfinite(command_seconds) or not 0 < command_seconds <= .2:
             raise ValueError("Native command duration must be between 0 and 200ms")
         clearing = state.scene is Scene.EXIT
-        if state.scene is not Scene.BATTLE or state.player is None or not state.enemies:
+        if self.run_key != state.run_key:
+            self.run_key = state.run_key
             self._reset_recovery()
+        if not clearing or state.player is None:
+            self._reset_exit_recovery()
+        if state.scene is not Scene.BATTLE or state.player is None or not state.enemies:
+            self._reset_battle_recovery()
         if state.scene not in (Scene.BATTLE, Scene.EXIT) or state.player is None:
             return TacticalDecision((Action(reason="waiting for a unique player and battle anchor"),))
         player = state.player
@@ -62,6 +136,7 @@ class RulePolicy:
             self.target_id = None
             if hold_target is None:
                 action = self.shop.choose(state, command_seconds=command_seconds) or exit_action(state)
+                action = self._recover_exit(state, action, command_seconds)
                 return TacticalDecision((action,), TacticalContext(loot=loot))
             # Progression rewards can change rooms on contact. Collect ordinary
             # drops first, without crossing one on the way to another pickup.
@@ -69,11 +144,6 @@ class RulePolicy:
             progression = tuple(Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile)
                                 for p in native.get("pickups", ()) if p.get("kind") in (-1, -2, -3))
             state = replace(state, obstacles=state.obstacles + progression)
-        if self.run_key != state.run_key:
-            self.run_key, self.target_id = state.run_key, None
-            self.firing_goal = self.firing_target = None
-            self.next_firing_search = 0.0
-            self._reset_recovery()
         position = x, y
         last_position = self.last_position
         stationary = last_position is not None and math.dist(position, last_position) < 1
@@ -219,7 +289,8 @@ class RulePolicy:
                                reason=("collect remaining drops before exit; " if clearing else "safe loot path; ") + route.reason)
 
             if clearing:
-                return TacticalDecision((collect(hold_target, False),), context)
+                action = self._recover_exit(state, collect(hold_target, False), command_seconds, progression)
+                return TacticalDecision((action,), context)
             replacement = next((p.track for p in loot if p.reachable and not p.value
                                 and 2 <= p.kind <= 10 and p.kind != 8), None)
             actions = []
@@ -274,7 +345,7 @@ class RulePolicy:
                 self.escape_steps -= 1
             else:
                 self.escape_steps = 0
-        if not escaping and attack_mode and not selected.hit:
+        if not escaping and attack_mode and not selected.hit and state.tile_size > 0:
             if self.firing_target != target.identifier:
                 self.firing_goal = None
                 self.firing_target = target.identifier
@@ -282,11 +353,20 @@ class RulePolicy:
                 self.goal_closest, self.goal_stalled = math.inf, 0
             if self.firing_goal is not None:
                 goal_distance = math.dist((x, y), self.firing_goal)
-                if goal_distance < 6:
+                cell = int(x // state.tile_size), int(y // state.tile_size)
+                new_cell = cell not in self.firing_route_cells
+                self.firing_route_cells.add(cell)
+                gx, gy = self.firing_goal
+                half_step = state.combat.move_speed * command_seconds / 2
+                if max(abs(x - gx), abs(y - gy)) <= half_step:
+                    # No full cardinal command can bring us closer and the actual shot still misses.
+                    self.blocked_firing_goals.add(self.firing_goal)
                     self.firing_goal = None
                     self.goal_closest, self.goal_stalled = math.inf, 0
-                elif goal_distance < self.goal_closest - .5:
-                    self.goal_closest, self.goal_stalled = goal_distance, 0
+                    self.next_firing_search = 0.0
+                elif new_cell or goal_distance < self.goal_closest - .5:
+                    self.goal_closest = min(self.goal_closest, goal_distance)
+                    self.goal_stalled = 0
                 else:
                     self.goal_stalled += 1
                     if self.goal_stalled >= 20:
@@ -295,6 +375,7 @@ class RulePolicy:
                         self.goal_closest, self.goal_stalled = math.inf, 0
                         self.next_firing_search = 0.0
             if self.firing_goal is None and state.captured_at >= self.next_firing_search:
+                self.firing_route_cells.clear()
                 self.firing_goal = (firing_destination(state, target, age, excluded=self.blocked_firing_goals)
                                     if self.blocked_firing_goals else firing_destination(state, target, age))
                 self.goal_closest = math.dist((x, y), self.firing_goal) if self.firing_goal is not None else math.inf
@@ -304,7 +385,7 @@ class RulePolicy:
                 # Plan with the same wall clearance that the command validator
                 # uses, so a rejected corner step cannot reverse local steering.
                 route = exit_action(replace(state, destination=self.firing_goal, exit_direction=Direction.STOP),
-                                    clearance=movement_clearance)
+                                    clearance=movement_clearance, arrival_radius=0)
                 # Follow one short command before re-reading the native state;
                 # requiring a straight .25s path rejects valid corner turns.
                 if route.move is not Direction.STOP and rule_score(route.move, command_seconds) != -float("inf"):
@@ -330,7 +411,8 @@ class RulePolicy:
         if escaping:
             reason = "oscillation recovery: move out of repeated path; " + reason
         if routing:
-            reason += "; " + route.reason
+            reason += (f"; target={target.identifier}, health={target.health}, firing_goal={self.firing_goal}; "
+                       + route.reason)
         emergency = (held in (4, 9) and can_use and native["scalars"][10] <= 0
                      and distance <= player.box.radius * .35 and ttc <= .06
                      and max(context.clearance) <= 0
@@ -358,7 +440,12 @@ class RulePolicy:
                           use_item=use_item)
 
         if clearing:
-            return TacticalDecision((action_for(move, auto_use),), context)
+            def safe_escape(direction):
+                metrics = geometry(direction, command_seconds)
+                return metrics is not None and metrics[0] > 0
+
+            action = self._recover_exit(state, action_for(move, auto_use), command_seconds, progression, safe_escape)
+            return TacticalDecision((action,), context)
         safe = {d: p for d, p in positions.items() if p is not None and p[0] > 0}
         if blocked or routing or escaping or recovering or not safe:
             fixed = action_for(move, auto_use)

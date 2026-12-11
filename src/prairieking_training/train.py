@@ -48,7 +48,7 @@ def load_config(value="real_game"):
     limits = {"seed": (0, 100000), "total_timesteps": (MIN_TIMESTEPS, MAX_TIMESTEPS), "n_envs": (1, 4),
         "n_steps": (16, 2048), "batch_size": (8, 256), "n_epochs": (1, 8),
         "torch_threads": (1, 4), "save_freq": (10000, 1000000),
-        "max_tree_rss_mb": (256, 8192), "min_available_mb": (1024, 8192)}
+        "max_tree_rss_mb": (256, 8192), "min_available_mb": (512, 8192)}
     for key, (low, high) in limits.items():
         if type(config.get(key)) is not int or not low <= config[key] <= high:
             raise ValueError(f"Invalid bounded training setting: {key}")
@@ -277,6 +277,8 @@ def save_model(model, output, name, config, *, normalization, report=None, publi
     output.mkdir(parents=True, exist_ok=True)
     artifact = output / (name + ".zip")
     staging = output / (name + ".pending.zip")
+    if matching_pair(staging):
+        commit_checkpoint(artifact)
     model.save(str(staging), exclude=["_last_obs", "_last_original_obs", "_last_episode_starts",
                                     "ep_info_buffer", "ep_success_buffer"])
     with ZipFile(staging, "a") as model_zip:
@@ -298,7 +300,7 @@ def save_model(model, output, name, config, *, normalization, report=None, publi
             from prairieking_training.export import export_actor
             export_actor(model, output, document, normalization)
         except Exception as error:
-            print(f"[RL export failed] {type(error).__name__}: {error}; PPO checkpoint is saved and resumable", flush=True)
+            raise RuntimeError(f"PPO checkpoint saved at {artifact}, but desktop export failed: {error}") from error
 
 
 class TrainingLogStream:
@@ -419,7 +421,7 @@ def run_training(args, config, output, parser):
     start_steps = resumed["num_timesteps"] if resumed else 0
     rollout_size = config["n_steps"] * config["n_envs"]
     if start_steps >= target:
-        print(f"[RL complete] checkpoint already at {start_steps} steps; target={target}", flush=True)
+        print(f"[RL complete] checkpoint already at {start_steps} steps; target={target}; checkpoint={resume}", flush=True)
         return 0
     stop_steps = start_steps + ((target - start_steps + rollout_size - 1) // rollout_size) * rollout_size
     output.mkdir(parents=True, exist_ok=True)
@@ -461,6 +463,7 @@ def run_training(args, config, output, parser):
             self.stats = snapshot(normalizer)
             self.steps, self.updates = model.num_timesteps, model._n_updates
             self.updating = False
+            self.retries = 0
             throughput = rollout_size / max(1e-9, time.perf_counter() - self.rollout_started)
             diagnostics = {key: round(float(value), 6) for key, value in training_logger.name_to_value.items()
                            if key in ("train/approx_kl", "train/clip_fraction", "train/learning_rate",
@@ -496,7 +499,6 @@ def run_training(args, config, output, parser):
                 if metrics["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or metrics["victory"]:
                     raise RuntimeError("Unexpected original-game terminal outcome")
                 self.completed_episodes += 1
-                self.retries = 0
                 progress = episode_progress(metrics)
                 record_episode(output, {"run": run_dir.name, "worker": worker, "seed": seed,
                     "episode": self.completed_episodes, "sampled_at_step": self.num_timesteps,

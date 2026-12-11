@@ -31,7 +31,7 @@ class StartupTests(unittest.TestCase):
         config, output = load_config()
         self.assertEqual(config["startup"], {"resume": "auto"})
         self.assertEqual((config["schema"], output.name), (7, "original_tactical_ppo_v2"))
-        self.assertEqual(config["min_available_mb"], 1024)
+        self.assertEqual(config["min_available_mb"], 512)
         self.assertEqual(config["total_timesteps"], 300000)
         self.assertEqual(config["net_arch"], {"pi": [128, 128], "vf": [256, 256]})
         self.assertEqual(config["environment"]["max_steps"], 0)
@@ -300,6 +300,12 @@ class CheckpointRecoveryTests(unittest.TestCase):
         for call in model.predict.call_args_list:
             np.testing.assert_array_equal(call.args[0], frozen.normalize_obs(raw))
             self.assertTrue(call.kwargs["deterministic"])
+
+        unexpected = {**episode, "terminal_reason": "victory", "victory": 1}
+        env.step.return_value = (raw, 0, True, False, {"episode": unexpected})
+        with patch("prairieking_training.env.OriginalGameEnv", return_value=env):
+            with self.assertRaisesRegex(RuntimeError, "terminal outcome"):
+                evaluate(model, config, episodes=1, normalizer=frozen)
         for key, value in snapshot(frozen).items():
             np.testing.assert_array_equal(value, stats[key])
 
@@ -445,13 +451,22 @@ class CheckpointRecoveryTests(unittest.TestCase):
                                       side_effect=lambda path, _doc: stats[path]))
             freeze = stack.enter_context(patch("prairieking_training.normalization.make_normalizer"))
             save = stack.enter_context(patch("prairieking_training.train.save_model"))
-            stack.enter_context(patch.object(evaluation, "evaluate",
+            evaluate = stack.enter_context(patch.object(evaluation, "evaluate",
                                             side_effect=[{**reference, "mean_lives_lost": 1.0}, reference]))
             stack.enter_context(redirect_stdout(StringIO()))
             self.assertEqual(evaluation.main([str(candidate), "--promote"]), 0)
-        self.assertIs(freeze.call_args_list[0].args[2], stats[candidate])
-        self.assertIs(freeze.call_args_list[1].args[2], stats[incumbent])
-        self.assertIs(save.call_args.kwargs["normalization"], stats[candidate])
+            self.assertIs(freeze.call_args_list[0].args[2], stats[candidate])
+            self.assertIs(freeze.call_args_list[1].args[2], stats[incumbent])
+            self.assertIs(save.call_args.kwargs["normalization"], stats[candidate])
+
+            evaluate.side_effect = [reference, reference]
+            save.reset_mock()
+            with patch("prairieking_training.train.matching_pair", return_value=False), \
+                    patch("prairieking_training.export.export_actor") as export:
+                self.assertEqual(evaluation.main([str(candidate), "--promote"]), 0)
+            save.assert_not_called()
+            self.assertIs(export.call_args.args[2], documents[incumbent])
+            self.assertIs(export.call_args.args[3], stats[incumbent])
 
     def test_recovery_pairs_preserve_their_own_normalization(self):
         import numpy as np
@@ -483,17 +498,22 @@ class CheckpointRecoveryTests(unittest.TestCase):
             np.testing.assert_array_equal(read_stats(staged, read_bundle(staged))["obs_mean"], new["obs_mean"])
 
             replace_file = train.os.replace
+            manifest_commits = 0
 
             def interrupted(source, target):
+                nonlocal manifest_commits
                 if Path(source).name == "latest.pending.json":
-                    raise OSError("manifest commit interrupted")
+                    manifest_commits += 1
+                    if manifest_commits == 2:
+                        raise OSError("manifest commit interrupted")
                 return replace_file(source, target)
 
             with patch.object(train.os, "replace", side_effect=interrupted):
                 with self.assertRaisesRegex(OSError, "manifest"):
                     save_model(model, output, "latest", config, normalization=new)
             recovery = output / "latest.recovery.zip"
-            np.testing.assert_array_equal(read_stats(recovery, read_bundle(recovery))["obs_mean"], old["obs_mean"])
+            # A fully verified pending pair is committed before staging the next save.
+            np.testing.assert_array_equal(read_stats(recovery, read_bundle(recovery))["obs_mean"], new["obs_mean"])
             resumed = resolve_resume(output, "latest")
             self.assertEqual(resumed.name, "latest.zip")
             np.testing.assert_array_equal(read_stats(resumed, read_bundle(resumed))["obs_mean"], new["obs_mean"])
@@ -749,6 +769,175 @@ class ShopChoiceTests(unittest.TestCase):
         native_action(teacher, self.packet(coins=0, lives=20))
         self.assertIn("no affordable", teacher.last_reason)
 
+    def test_extra_life_is_only_bought_when_lives_are_low(self):
+        for lives in (2, 1, 0):
+            with self.subTest(lives=lives):
+                controller = RuleController()
+                raw = self.packet(coins=10, lives=lives)
+                raw["store"] = [raw["store"][1]]
+                native_action(controller, raw)
+                if lives > 1:
+                    self.assertIsNone(controller.policy.shop.choice)
+                    self.assertIn("follow exit", controller.last_reason)
+                else:
+                    self.assertEqual(controller.policy.shop.choice[0], 5)
+
+    def test_saves_eleven_coins_for_damage_unless_an_extra_life_is_urgent(self):
+        controller = RuleController()
+        raw = self.packet(coins=11)
+        raw["store"][1].update(kind=3, price=8)
+        native_action(controller, raw)
+        self.assertIsNone(controller.policy.shop.choice)
+        self.assertIn("saving coins for bullet damage (price=15, coins=11); follow exit", controller.last_reason)
+
+        raw["scalars"][0] = 1
+        raw["store"][1].update(kind=5, price=10)
+        native_action(controller, raw)
+        self.assertEqual(controller.policy.shop.choice[0], 5)
+
+    def test_first_fire_speed_can_spend_down_to_cheapest_remaining_damage_reserve(self):
+        controller = RuleController()
+        raw = self.packet(coins=25)
+        raw["store"][1].update(kind=8, price=40)
+        raw["store"][2].update(kind=7, price=30)
+        native_action(controller, raw)
+        self.assertEqual(controller.policy.shop.choice[0], 0)  # 25 - 10 leaves exactly 15.
+
+        # A skipped damage offer no longer sets the reserve for the same visit.
+        controller = RuleController()
+        raw["scalars"][1] = 30
+        expensive_offer = raw["store"].pop(1)
+        native_action(controller, raw)
+        self.assertEqual(controller.policy.shop.choice[0], 7)
+        self.assertTrue(controller.policy.shop.skip_stalled_purchase())
+        raw["store"].append(expensive_offer)
+        raw["scalars"][1] = 25
+        native_action(controller, raw)
+        self.assertIsNone(controller.policy.shop.choice)
+        self.assertIn("saving coins for bullet damage (price=40, coins=25)", controller.last_reason)
+
+    def test_world_two_only_buys_first_boots_if_damage_reserve_survives(self):
+        for coins, run_speed, buy_boots in ((24, 0, True), (23, 0, True), (20, 0, False), (24, 1, False)):
+            with self.subTest(coins=coins, run_speed=run_speed):
+                controller = RuleController()
+                raw = self.packet(coins=coins)
+                raw["scalars"][2], raw["scalars"][8] = 1, run_speed
+                raw["store"][0].update(kind=1, price=20)
+                raw["store"][1].update(kind=3, price=8)
+                raw["store"][2].update(kind=7, price=30)
+                native_action(controller, raw)
+                if buy_boots:
+                    self.assertEqual(controller.policy.shop.choice[0], 3)
+                else:
+                    self.assertIsNone(controller.policy.shop.choice)
+                    self.assertIn(f"saving coins for bullet damage (price=30, coins={coins}); follow exit",
+                                  controller.last_reason)
+
+    def test_stalled_shop_exit_rotates_then_resumes_route_after_movement(self):
+        for normal_move in (Direction.LEFT, Direction.STOP):
+            with self.subTest(normal_move=normal_move):
+                controller = RuleController()
+                raw = self.packet(coins=11)
+                raw["enemies"] = []
+                raw["scalars"][2:4] = [0, 4]
+                raw["store"] = [{"id": 3, "kind": 3, "price": 8, "x": 372, "y": 312}]
+                raw["player"][:2] = [390, 273]
+                raw["guidance"]["combat"].update(sprite_x=378, sprite_y=261)
+                with patch("prairieking.navigation.exit_action", return_value=Action(normal_move)):
+                    native_action(controller, raw)
+                    self.assertTrue(controller.policy.shop.skip_stalled_purchase())
+                    for _ in range(5):
+                        action, _ = native_action(controller, raw)
+                        self.assertEqual(DIRECTIONS[action[0]], normal_move)
+                        self.assertIn("follow exit", controller.last_reason)
+                    for _ in range(6):
+                        decision = controller.plan(controller.state(raw)).action_for(TacticalAction.BALANCED)
+                        self.assertIs(decision.move, Direction.DOWN)
+                        self.assertEqual(decision.valid_for, controller.command_seconds)
+                    action, _ = native_action(controller, raw)
+                    self.assertIs(DIRECTIONS[action[0]], Direction.LEFT)
+                    self.assertIn("exit recovery left", controller.last_reason)
+                    raw["player"][1] += 24
+                    raw["guidance"]["combat"]["sprite_y"] += 24
+                    action, _ = native_action(controller, raw)
+                    self.assertIs(DIRECTIONS[action[0]], normal_move)
+                    self.assertNotIn("exit recovery", controller.last_reason)
+
+    def test_shop_exit_recovery_breaks_nine_pixel_horizontal_oscillation(self):
+        controller = RuleController()
+        raw = self.packet(coins=0)
+        raw["enemies"] = []
+        raw["store"] = []
+        raw["scalars"][2:4] = [0, 4]
+        with patch("prairieking.navigation.exit_action") as route:
+            for sprite_x, move in ((378, Direction.RIGHT), (387, Direction.LEFT)) * 3:
+                raw["player"][:2] = [sprite_x + 12, 273]
+                raw["guidance"]["combat"].update(sprite_x=sprite_x, sprite_y=261)
+                route.return_value = Action(move)
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], move)
+                self.assertNotIn("exit recovery", controller.last_reason)
+
+            route.return_value = Action(Direction.RIGHT)
+            for offset in (0, 9, 18):
+                raw["player"][:2] = [390, 273 + offset]
+                raw["guidance"]["combat"].update(sprite_x=378, sprite_y=261 + offset)
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], Direction.DOWN)
+                self.assertIn("exit recovery down", controller.last_reason)
+
+            raw["player"][1] = 297
+            raw["guidance"]["combat"]["sprite_y"] = 285
+            action, _ = native_action(controller, raw)
+            self.assertIs(DIRECTIONS[action[0]], Direction.RIGHT)
+            self.assertNotIn("exit recovery", controller.last_reason)
+
+    def test_shop_exit_vertical_loop_tries_both_sides_before_moving_down_again(self):
+        controller = RuleController()
+        raw = self.packet(coins=0)
+        raw["enemies"] = []
+        raw["store"] = []
+        raw["scalars"][2:4] = [2, 6]
+        raw["guidance"]["combat"]["sprite_x"] = 352.5
+        # Fixed observations within the reported vertical band, including a still
+        # frame at the trigger. The log only samples some of the native requests.
+        with patch("prairieking.navigation.exit_action") as route:
+            for index, sprite_y in enumerate((234, 243, 252, 243, 234, 243, 243)):
+                raw["player"][:2] = [364.5, sprite_y + 12]
+                raw["guidance"]["combat"]["sprite_y"] = sprite_y
+                move = Direction.UP if sprite_y == 252 else Direction.DOWN
+                route.return_value = Action(move, reason="fixture exit waypoint")
+                action, _ = native_action(controller, raw)
+                self.assertIn("fixture exit waypoint", controller.last_reason)
+                self.assertIs(DIRECTIONS[action[0]], move if index < 6 else Direction.LEFT)
+            for _ in range(5):
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], Direction.LEFT)
+            action, _ = native_action(controller, raw)
+            self.assertIs(DIRECTIONS[action[0]], Direction.RIGHT)
+            raw["guidance"]["combat"]["sprite_x"] += 27
+            raw["player"][0] += 27
+            action, _ = native_action(controller, raw)
+            self.assertIs(DIRECTIONS[action[0]], Direction.DOWN)
+            self.assertNotIn("exit recovery", controller.last_reason)
+
+    def test_exit_recovery_does_not_step_into_progression_reward_while_collecting(self):
+        controller = RuleController()
+        raw = self.packet(coins=0)
+        raw["enemies"] = []
+        raw["store"] = []
+        raw["pickups"] = [
+            {"id": 1, "x": 500, "y": 375, "kind": 0, "remaining_ms": 3000, "value": 1},
+            {"id": 2, "x": 384, "y": 426, "kind": -1, "remaining_ms": 3000, "value": 0},
+        ]
+        with patch("prairieking.policy.exit_action", return_value=Action(Direction.LEFT)):
+            for _ in range(6):
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], Direction.LEFT)
+            action, _ = native_action(controller, raw)
+        self.assertIs(DIRECTIONS[action[0]], Direction.RIGHT)
+        self.assertIn("collect remaining drops before exit", controller.last_reason)
+
     def offset_shop_packet(self, player=(65, 358, 24, 24)):
         # Geometry regression fixture, not an exact recording of the user's
         # shop: its log did not contain product or merchant rectangles.
@@ -758,7 +947,7 @@ class ShopChoiceTests(unittest.TestCase):
         raw["scalars"][2:4] = [0, 2]
         raw["store"] = [{"id": 3, "kind": 3, "price": 8, "x": 372, "y": 312},
                         {"id": 0, "kind": 0, "price": 10, "x": 432, "y": 312},
-                        {"id": 6, "kind": 6, "price": 15, "x": 492, "y": 312}]
+                        {"id": 6, "kind": 9, "price": 15, "x": 492, "y": 312}]
         raw["guidance"]["transit_obstacles"] = [
             {"x": 348, "y": 288, "width": 48, "height": 48},
             {"x": 408, "y": 288, "width": 48, "height": 48},
@@ -775,7 +964,7 @@ class ShopChoiceTests(unittest.TestCase):
         raw["store"][2]["price"] = 30
         teacher.policy.shop.visit = (("original",), 0, 2)
         teacher.policy.shop.excluded = {(3, 372, 312), (1, 432, 312)}
-        action = native_action(teacher, raw)
+        action, _ = native_action(teacher, raw)
         self.assertIn(DIRECTIONS[action[0]], (Direction.LEFT, Direction.DOWN))
         self.assertIn("follow exit", teacher.last_reason)
 
@@ -818,6 +1007,7 @@ class ShopChoiceTests(unittest.TestCase):
         # A player box near the reported sprite location and selected product.
         raw = self.offset_shop_packet(player=(472, 303.5, 24, 24))
         raw["scalars"][1] = 17
+        raw["store"][2]["kind"] = 6
         action, _ = native_action(controller, raw)
         self.assertEqual(action, [DIRECTIONS.index(Direction.RIGHT), 0, 0])
         self.assertIn("step into the selected item", controller.last_reason)
@@ -1316,11 +1506,57 @@ class MemoryGuardTests(unittest.TestCase):
         with patch("prairieking_training.memory.time.monotonic", return_value=1), \
                 patch("prairieking_training.memory.cgroup_memory", return_value=()):
             with self.assertRaisesRegex(MemoryError, "process tree reached.*limit 300 MiB"):
-                guard.check(force=True)
+                guard.check()
             guard.max_rss = 1000
             guard.psutil.virtual_memory = lambda: SimpleNamespace(available=50 * unit)
-            with self.assertRaisesRegex(MemoryError, "system available memory.*minimum 100 MiB"):
-                guard.check(force=True)
+            with patch("prairieking_training.memory.gc.collect") as collect:
+                with self.assertRaisesRegex(MemoryError, "system available memory.*minimum 100 MiB"):
+                    guard.check(force=True)
+                collect.assert_not_called()
+
+    def test_runtime_low_headroom_rechecks_recovers_and_counts_consecutive_samples(self):
+        unit = 1024 ** 2
+        guard = object.__new__(MemoryGuard)
+        guard.last_check, guard.max_rss, guard.min_available = 0, 3072, 512
+        guard.root = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=20 * unit),
+                                     children=lambda recursive: [])
+        host = Mock(return_value=SimpleNamespace(available=1024 * unit))
+        guard.psutil = SimpleNamespace(virtual_memory=host, NoSuchProcess=ProcessLookupError)
+        low = ((1024 * unit, 600 * unit, "v2"),)
+        recovered = ((1024 * unit, 512 * unit, "v2"),)
+        with patch("prairieking_training.memory.time.monotonic", return_value=1) as clock, \
+                patch("prairieking_training.memory.cgroup_memory") as budgets, \
+                patch("prairieking_training.memory.gc.collect") as collect:
+            # The first dip recovers to the threshold on the post-GC read.
+            budgets.side_effect = [low, recovered]
+            guard.check()
+            self.assertEqual((guard.available_mb, guard.low_available_strikes), (512, 0))
+            self.assertEqual(host.call_count, 2)
+            collect.assert_called_once_with()
+
+            budgets.side_effect = None
+            budgets.return_value = low
+            for count in (1, 2):
+                clock.return_value += .5
+                guard.check()
+                guard.check()  # Same timestamp: no new sample.
+                self.assertEqual(guard.low_available_strikes, count)
+            budgets.return_value = recovered
+            clock.return_value += .5
+            guard.check()
+            self.assertEqual(guard.low_available_strikes, 0)
+
+            budgets.return_value = low
+            self.assertEqual(guard.low_available_limit, 6)
+            for count in range(1, guard.low_available_limit):
+                clock.return_value += .5
+                guard.check()
+                self.assertEqual(guard.low_available_strikes, count)
+            clock.return_value += .5
+            with self.assertRaisesRegex(MemoryError, "system available memory"):
+                guard.check()
+            self.assertEqual(guard.low_available_strikes, guard.low_available_limit)
+            self.assertEqual(collect.call_count, 3)  # Once per low-memory streak.
 
     def test_container_headroom_overrides_large_host_available_memory(self):
         unit = 1024 ** 2

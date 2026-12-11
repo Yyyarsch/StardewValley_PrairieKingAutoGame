@@ -15,6 +15,7 @@ class ShopDecision:
     """Buy affordable upgrades while the original shop keeps offering them."""
 
     # ITEM_* constants read from the supported original game assembly.
+    DAMAGE_KINDS = (6, 7, 8)
     ITEMS = {0: (30, "fire speed"), 1: (30, "fire speed"), 2: (30, "fire speed"),
              3: (15, "run speed"), 4: (15, "run speed"), 5: (10, "extra life"),
              6: (40, "bullet damage"), 7: (40, "bullet damage"), 8: (40, "bullet damage"),
@@ -61,7 +62,7 @@ class ShopDecision:
             value = self.ITEMS[o["kind"]][0]
             if o["kind"] == 5 and lives <= 1:
                 value = 100
-            elif 6 <= o["kind"] <= 8 and native["scalars"][7] <= 1:
+            elif o["kind"] in self.DAMAGE_KINDS and native["scalars"][7] <= 1:
                 value += 10
             elif 0 <= o["kind"] <= 2 and native["scalars"][9] == 0:
                 value += 5
@@ -99,11 +100,27 @@ class ShopDecision:
 
     def _approach(self, state, offers, coins, command_seconds, priority):
         if self.choice is None:
-            affordable = [o for o in offers if o["kind"] in self.ITEMS and 0 <= o["price"] <= coins
-                          and (o["kind"], o["x"], o["y"]) not in self.excluded]
+            scalars = state.native["scalars"]
+            available = [o for o in offers if o["kind"] in self.ITEMS
+                         and (o["kind"], o["x"], o["y"]) not in self.excluded]
+            affordable = [o for o in available if 0 <= o["price"] <= coins
+                          and (o["kind"] != 5 or scalars[0] <= 1)]
+            next_damage_price = min((o["price"] for o in available
+                                     if o["kind"] in self.DAMAGE_KINDS and o["price"] > coins), default=None)
+            skip_reason = "no affordable supported upgrade"
+            if next_damage_price is not None and coins >= next_damage_price * 0.5:
+                reserve = next_damage_price * 0.5
+                first_upgrades = set()
+                if scalars[9] == 0:
+                    first_upgrades.add(0)
+                if scalars[2] > 0 and scalars[8] == 0:
+                    first_upgrades.add(3)
+                affordable = [o for o in affordable if o["kind"] == 5
+                              or (o["kind"] in first_upgrades and coins - o["price"] >= reserve)]
+                skip_reason = f"saving coins for bullet damage (price={next_damage_price}, coins={coins})"
             if not affordable:
-                return replace(self._leave_shop(state, offers),
-                               reason="shop skip: no affordable supported upgrade; follow exit"), ""
+                route = self._leave_shop(state, offers)
+                return replace(route, reason=f"shop skip: {skip_reason}; follow exit; {route.reason}"), ""
             selected = max(affordable, key=priority)
             self.choice = selected["kind"], selected["x"], selected["y"], coins
         kind, x, y, _ = self.choice
@@ -175,7 +192,7 @@ def firing_destination(state, target, age=0.0, *, excluded=()):
     return None
 
 
-def exit_action(state, *, contact_step=None, contact_direction=Direction.STOP, clearance=1):
+def exit_action(state, *, contact_step=None, contact_direction=Direction.STOP, clearance=1, arrival_radius=None):
     if state.player is None or state.destination is None or state.tile_size <= 0:
         return Action(reason="waiting for a verified exit")
     tile = state.tile_size
@@ -262,7 +279,8 @@ def exit_action(state, *, contact_step=None, contact_direction=Direction.STOP, c
         return Action(reason="exit route is blocked; waiting for the map to open")
     if goal == start:
         waypoint = connect((x, y), (gx, gy), abs(gx - x) > abs(gy - y))
-        if waypoint is not None and math.hypot(gx - x, gy - y) <= tile / 5:
+        radius = tile / 5 if arrival_radius is None else arrival_radius
+        if waypoint is not None and math.hypot(gx - x, gy - y) <= radius:
             if contact_step is None:
                 return Action(state.exit_direction, reason="cross the verified level exit")
             # Choose the initial crossing direction toward the real item.
