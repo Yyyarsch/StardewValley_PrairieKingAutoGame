@@ -311,6 +311,39 @@ class CheckpointRecoveryTests(unittest.TestCase):
 
 
 
+    def test_evaluation_counts_stalled_seed_and_continues(self):
+        from prairieking_training.evaluate import compare_reports, evaluate
+
+        config, _ = load_config()
+        config["engine"] = {}
+        complete = {**dict.fromkeys(EVENT_KEYS, 0), "levels": [(0, 1)], "r": 5,
+                    "pre_final_boss": 1, "terminal_reason": "before_final_boss_defeat", "time_limit": False}
+        env = Mock(episode_events={"life_lost": 2, "seconds": 33, "kills": 4},
+                   episode_reward_terms={"life_lost": -20}, levels={(0, 0), (0, 3)})
+        env.reset.return_value = (None, {})
+        env.step.side_effect = [(None, 0, True, False, {"episode": complete}),
+                                NavigationStalled("blocked exit"),
+                                (None, 0, True, False, {"episode": complete})]
+        with patch("prairieking_training.env.OriginalGameEnv", return_value=env):
+            result = evaluate(None, config, episodes=3, seed=2000002)
+        self.assertEqual([call.kwargs["seed"] for call in env.reset.call_args_list], [2000002, 2000003, 2000004])
+        env.close.assert_called_once()
+        self.assertEqual(result["stall_rate"], 1 / 3)
+        self.assertEqual(result["stalled_seeds"], [{"seed": 2000003, "detail": "blocked exit"}])
+        self.assertEqual(set(result["goal_seconds_by_seed"]), {2000002, 2000004})
+        self.assertEqual(result["mean_lives_lost"], 2 / 3)
+        self.assertEqual(result["mean_stages_reached"], 8 / 3)
+        self.assertEqual(result["mean_return"], -10 / 3)
+        reference = {**result, "stall_rate": 0, "deathless_pre_final_boss_rate": 0}
+        self.assertEqual(compare_reports(reference, result)["stall_rate_delta"], 1 / 3)
+        self.assertIsNone(promotion_reason(reference, result))
+        reference["stall_rate"] = 1 / 3
+        self.assertIsNone(promotion_reason(reference, result))
+        reference["stall_rate"] = 2 / 3
+        self.assertEqual(promotion_reason(reference, result), "deathless_pre_final_boss_rate")
+        reference["mean_stages_reached"] += 1
+        self.assertIsNone(promotion_reason(reference, result))
+
     def test_model_promotion_prioritizes_finishing_without_losing_lives(self):
         reference = {"deathless_pre_final_boss_rate": 0.0, "pre_final_boss_rate": 1.0,
                      "mean_stages_reached": 13.0, "mean_lives_lost": 2.0, "mean_return": 5.0,
@@ -532,6 +565,36 @@ class CheckpointRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "VecNormalize"):
                 read_stats(resumed, raw)
 
+    def test_prune_archived_checkpoints_keeps_recent_window_and_top_level_models(self):
+        from prairieking_training.train import ARCHIVE_RETENTION_STEPS, prune_archived_checkpoints
+        self.assertEqual(ARCHIVE_RETENTION_STEPS, 500000)
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            for name in ("latest.zip", "latest.json", "best_model.zip", "best_model.json"):
+                (output / name).write_text("keep", encoding="utf-8")
+            old_run = output / "runs" / "20261210T000000Z"
+            recent_run = output / "runs" / "20261211T000000Z"
+            old_run.mkdir(parents=True)
+            recent_run.mkdir(parents=True)
+            for directory_path, stem, steps in (
+                (old_run, "start", 0),
+                (old_run, "step_051200", 51200),
+                (old_run, "step_159744", 159744),
+                (recent_run, "start", 159744),
+                (recent_run, "step_200704", 200704),
+                (recent_run, "step_700416", 700416),
+            ):
+                (directory_path / f"{stem}.zip").write_bytes(b"zip")
+                (directory_path / f"{stem}.json").write_text(json.dumps({"num_timesteps": steps}), encoding="utf-8")
+            removed = prune_archived_checkpoints(output, 700416)
+            self.assertEqual(removed, 3)
+            self.assertFalse(old_run.exists())
+            self.assertTrue((recent_run / "step_200704.zip").is_file())
+            self.assertTrue((recent_run / "step_700416.zip").is_file())
+            self.assertTrue((recent_run / "start.zip").is_file())
+            for name in ("latest.zip", "best_model.zip"):
+                self.assertTrue((output / name).is_file())
+
 
 def rule_packet():
     """A protocol fixture only; no stepping, physics or game simulation."""
@@ -598,6 +661,40 @@ class TacticalPolicyTests(unittest.TestCase):
     def plan(self, raw):
         controller = RuleController()
         return controller.plan(controller.state(raw))
+
+    def test_no_damage_recovery_switches_routes_and_releases_on_damage(self):
+        from prairieking.ballistics import Shot
+
+        controller = RuleController()
+        raw = rule_packet()
+        raw["enemies"][0]["health"] = 2
+        with patch("prairieking.policy.solutions", side_effect=lambda state, *_a, **_kw: (
+                Shot(state.enemies[0], Direction.UP, False, 50, 2, -50),)), patch(
+                "prairieking.policy.firing_destination", return_value=(312, 384)) as search, patch(
+                "prairieking.policy.exit_action", return_value=Action(Direction.LEFT, reason="fixture route")):
+            for count in range(1, 151):
+                raw["scalars"][12] += 50
+                decision = controller.plan(controller.state(raw))
+                if count in (59, 60, 149, 150):
+                    action = decision.action_for(TacticalAction.BALANCED)
+                    self.assertEqual("no-damage recovery" in action.reason, count >= 60)
+                    self.assertEqual("distant recovery" in action.reason, count >= 150)
+                    if count >= 60:
+                        self.assertFalse(decision.rl_effective)
+                        self.assertIs(action.move, Direction.LEFT)
+                        self.assertTrue(all(decision.action_for(tactic) == action for tactic in TacticalAction))
+            goal = controller.policy.distant_goal
+            self.assertIsNotNone(goal)
+            next_decision = controller.plan(controller.state(raw))
+            self.assertIn("distant recovery", next_decision.actions[0].reason)
+            self.assertEqual(controller.policy.distant_goal, goal)
+            raw["enemies"][0]["health"] -= 1
+            search.return_value = None
+            controller.policy.firing_goal = None
+            decision = controller.plan(controller.state(raw))
+            self.assertEqual(controller.policy.no_damage_steps, 0)
+            self.assertIsNone(controller.policy.distant_goal)
+            self.assertNotIn("no-damage recovery", decision.actions[0].reason)
 
     def test_corner_pressure_leaves_room_for_center_kiting(self):
         raw = rule_packet()
@@ -768,70 +865,11 @@ class ShopChoiceTests(unittest.TestCase):
         teacher = RuleController()
         native_action(teacher, self.packet(coins=0, lives=20))
         self.assertIn("no affordable", teacher.last_reason)
-
-    def test_extra_life_is_only_bought_when_lives_are_low(self):
-        for lives in (2, 1, 0):
-            with self.subTest(lives=lives):
-                controller = RuleController()
-                raw = self.packet(coins=10, lives=lives)
-                raw["store"] = [raw["store"][1]]
-                native_action(controller, raw)
-                if lives > 1:
-                    self.assertIsNone(controller.policy.shop.choice)
-                    self.assertIn("follow exit", controller.last_reason)
-                else:
-                    self.assertEqual(controller.policy.shop.choice[0], 5)
-
-    def test_saves_eleven_coins_for_damage_unless_an_extra_life_is_urgent(self):
-        controller = RuleController()
-        raw = self.packet(coins=11)
-        raw["store"][1].update(kind=3, price=8)
-        native_action(controller, raw)
-        self.assertIsNone(controller.policy.shop.choice)
-        self.assertIn("saving coins for bullet damage (price=15, coins=11); follow exit", controller.last_reason)
-
-        raw["scalars"][0] = 1
-        raw["store"][1].update(kind=5, price=10)
-        native_action(controller, raw)
-        self.assertEqual(controller.policy.shop.choice[0], 5)
-
-    def test_first_fire_speed_can_spend_down_to_cheapest_remaining_damage_reserve(self):
-        controller = RuleController()
-        raw = self.packet(coins=25)
-        raw["store"][1].update(kind=8, price=40)
-        raw["store"][2].update(kind=7, price=30)
-        native_action(controller, raw)
-        self.assertEqual(controller.policy.shop.choice[0], 0)  # 25 - 10 leaves exactly 15.
-
-        # A skipped damage offer no longer sets the reserve for the same visit.
-        controller = RuleController()
-        raw["scalars"][1] = 30
-        expensive_offer = raw["store"].pop(1)
-        native_action(controller, raw)
-        self.assertEqual(controller.policy.shop.choice[0], 7)
-        self.assertTrue(controller.policy.shop.skip_stalled_purchase())
-        raw["store"].append(expensive_offer)
-        raw["scalars"][1] = 25
-        native_action(controller, raw)
-        self.assertIsNone(controller.policy.shop.choice)
-        self.assertIn("saving coins for bullet damage (price=40, coins=25)", controller.last_reason)
-
-    def test_world_two_only_buys_first_boots_if_damage_reserve_survives(self):
-        for coins, run_speed, buy_boots in ((24, 0, True), (23, 0, True), (20, 0, False), (24, 1, False)):
-            with self.subTest(coins=coins, run_speed=run_speed):
-                controller = RuleController()
-                raw = self.packet(coins=coins)
-                raw["scalars"][2], raw["scalars"][8] = 1, run_speed
-                raw["store"][0].update(kind=1, price=20)
-                raw["store"][1].update(kind=3, price=8)
-                raw["store"][2].update(kind=7, price=30)
-                native_action(controller, raw)
-                if buy_boots:
-                    self.assertEqual(controller.policy.shop.choice[0], 3)
-                else:
-                    self.assertIsNone(controller.policy.shop.choice)
-                    self.assertIn(f"saving coins for bullet damage (price=30, coins={coins}); follow exit",
-                                  controller.last_reason)
+        teacher = RuleController()
+        raw = self.packet(coins=10, lives=3)
+        raw["store"] = [raw["store"][1]]
+        native_action(teacher, raw)
+        self.assertIn("type=5", teacher.last_reason)
 
     def test_stalled_shop_exit_rotates_then_resumes_route_after_movement(self):
         for normal_move in (Direction.LEFT, Direction.STOP):
@@ -947,7 +985,7 @@ class ShopChoiceTests(unittest.TestCase):
         raw["scalars"][2:4] = [0, 2]
         raw["store"] = [{"id": 3, "kind": 3, "price": 8, "x": 372, "y": 312},
                         {"id": 0, "kind": 0, "price": 10, "x": 432, "y": 312},
-                        {"id": 6, "kind": 9, "price": 15, "x": 492, "y": 312}]
+                        {"id": 6, "kind": 6, "price": 15, "x": 492, "y": 312}]
         raw["guidance"]["transit_obstacles"] = [
             {"x": 348, "y": 288, "width": 48, "height": 48},
             {"x": 408, "y": 288, "width": 48, "height": 48},
@@ -1007,7 +1045,6 @@ class ShopChoiceTests(unittest.TestCase):
         # A player box near the reported sprite location and selected product.
         raw = self.offset_shop_packet(player=(472, 303.5, 24, 24))
         raw["scalars"][1] = 17
-        raw["store"][2]["kind"] = 6
         action, _ = native_action(controller, raw)
         self.assertEqual(action, [DIRECTIONS.index(Direction.RIGHT), 0, 0])
         self.assertIn("step into the selected item", controller.last_reason)

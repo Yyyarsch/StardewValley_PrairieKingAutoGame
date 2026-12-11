@@ -11,7 +11,7 @@ DEFAULT_EPISODES = 10
 
 
 def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *, normalizer=None):
-    from prairieking_training.env import OriginalGameEnv
+    from prairieking_training.env import EVENT_KEYS, NavigationStalled, OriginalGameEnv
     from prairieking_training.train import episode_progress
     if type(episodes) is not int or not 1 <= episodes <= 100:
         raise ValueError("Invalid original evaluation episode count")
@@ -21,26 +21,40 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
                           check_resources=None if guard is None else guard.check, gamma=config["gamma"],
                           baseline=model is None)
     reports = []
+    stalled_seeds = []
     try:
         if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
             raise ValueError("Evaluation must use the original game version recorded in the checkpoints")
         for index in range(episodes):
             print(f"[RL evaluate] episode={index + 1}/{episodes}; seed={seed + index}", file=sys.stderr, flush=True)
-            observation, _ = env.reset(seed=seed + index)
-            while True:
-                if guard is not None:
-                    guard.check()
-                tactic = None if model is None else int(
-                    model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
-                observation, _, terminated, truncated, info = env.step(tactic)
-                if truncated:
-                    raise RuntimeError("Cannot compare an incomplete original game")
-                if terminated:
-                    episode = info["episode"]
-                    if episode["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or episode["victory"]:
-                        raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
-                    reports.append(episode)
-                    break
+            try:
+                observation, _ = env.reset(seed=seed + index)
+                while True:
+                    if guard is not None:
+                        guard.check()
+                    tactic = None if model is None else int(
+                        model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
+                    observation, _, terminated, truncated, info = env.step(tactic)
+                    if truncated:
+                        raise RuntimeError("Cannot compare an incomplete original game")
+                    if terminated:
+                        episode = info["episode"]
+                        if episode["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or episode["victory"]:
+                            raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
+                        reports.append(episode)
+                        break
+            except NavigationStalled as error:
+                detail = str(error)
+                events = getattr(env, "episode_events", {})
+                reward_terms = getattr(env, "episode_reward_terms", {})
+                levels = getattr(env, "levels", ())
+                episode = {key: events.get(key, 0) for key in EVENT_KEYS}
+                episode.update(victory=0, pre_final_boss=0, stalled=1, stall_detail=detail,
+                               terminal_reason="navigation_stalled", time_limit=0,
+                               r=sum(reward_terms.values()), levels=sorted(levels))
+                reports.append(episode)
+                stalled_seeds.append({"seed": seed + index, "detail": detail})
+                print(f"[RL evaluate] seed={seed + index} stalled: {detail}", file=sys.stderr, flush=True)
     finally:
         env.close()
     wins = [r for r in reports if r["victory"] > 0]
@@ -51,7 +65,9 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
     return {"origin": "stardew-original", "episodes": episodes, "seed_start": seed,
         "goal": "stop before final boss lethal hit; not a recorded game victory",
         "pre_final_boss_rate": len(goals) / episodes,
-        "mean_stages_reached": sum(episode_progress(r)["reached_stages"] for r in reports) / episodes,
+        "mean_stages_reached": sum(episode_progress(r)["reached_stages"] if r["levels"] else 0
+                                   for r in reports) / episodes,
+        "stall_rate": len(stalled_seeds) / episodes, "stalled_seeds": stalled_seeds,
         "deathless_pre_final_boss_rate": sum(r["life_lost"] == 0 for r in goals) / episodes,
         "mean_goal_seconds": sum(r["seconds"] for r in goals) / len(goals) if goals else None,
         "goal_seconds_by_seed": {seed + i: r["seconds"] for i, r in enumerate(reports) if r["pre_final_boss"] > 0},
@@ -70,7 +86,7 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
 
 
 def compare_reports(previous, current):
-    comparison = {}
+    comparison = {"stall_rate_delta": current.get("stall_rate", 0.0) - previous.get("stall_rate", 0.0)}
     for metric in ("deathless_pre_final_boss_rate", "pre_final_boss_rate", "mean_stages_reached",
                    "mean_lives_lost", "mean_return", "item_pickup_rate"):
         old, new = previous[metric], current[metric]
@@ -84,8 +100,15 @@ def compare_reports(previous, current):
 
 
 def promotion_reason(reference, candidate):
+    stall_rate = candidate.get("stall_rate", 0.0)
+    if stall_rate > 0 and stall_rate >= reference.get("stall_rate", 0.0):
+        return None
     change = compare_reports(reference, candidate)
     deathless = change["deathless_pre_final_boss_rate_delta"]
+    if change["stall_rate_delta"] < 0 and (
+            deathless < 0 or change["pre_final_boss_rate_delta"] < 0
+            or change["mean_stages_reached_delta"] < 0 or change["mean_lives_lost_delta"] > 0):
+        return None
     if deathless:
         return "deathless_pre_final_boss_rate" if deathless > 0 else None
 

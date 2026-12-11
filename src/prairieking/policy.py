@@ -38,6 +38,11 @@ class RulePolicy:
         self.firing_route_cells = set()
         self.goal_closest = math.inf
         self.goal_stalled = 0
+        self.no_damage_steps = 0
+        self.distant_goal = None
+        self.distant_index = 0
+        self.distant_positions = set()
+        self.distant_idle = 0
 
     def _reset_exit_recovery(self):
         self.exit_anchor = self.exit_last_position = None
@@ -109,6 +114,40 @@ class RulePolicy:
     def choose(self, state, *, age=None, command_seconds=.05, tactic=None):
         return self.plan(state, age=age, command_seconds=command_seconds).action_for(tactic)
 
+    def _distant_route(self, state, clearance, command_seconds, geometry):
+        position = state.player.box.center
+        tile = state.tile_size
+        if self.distant_goal is not None:
+            cell = tuple(int(value // (tile / 8)) for value in position)
+            self.distant_idle = self.distant_idle + 1 if cell in self.distant_positions else 0
+            self.distant_positions.add(cell)
+            if math.dist(position, self.distant_goal) <= tile / 5 or self.distant_idle >= 20:
+                self.distant_goal = None
+
+        def route_to(goal):
+            route = exit_action(replace(state, destination=goal, exit_direction=Direction.STOP),
+                                clearance=clearance)
+            metrics = geometry(route.move, command_seconds)
+            return route if route.move is not Direction.STOP and metrics is not None and metrics[0] > 0 else None
+
+        if self.distant_goal is not None:
+            return route_to(self.distant_goal)
+
+        points = ((.5, .5), (.25, .25), (.75, .25), (.75, .75), (.25, .75))
+        for _ in points:
+            fx, fy = points[self.distant_index]
+            self.distant_index = (self.distant_index + 1) % len(points)
+            goal = fx * state.width, fy * state.height
+            if math.dist(position, goal) < 3 * tile:
+                continue
+            route = route_to(goal)
+            if route is not None:
+                self.distant_goal = goal
+                self.distant_positions.clear()
+                self.distant_idle = 0
+                return route
+        return None
+
     def plan(self, state, *, age=None, command_seconds=.05):
         if not math.isfinite(command_seconds) or not 0 < command_seconds <= .2:
             raise ValueError("Native command duration must be between 0 and 200ms")
@@ -153,10 +192,16 @@ class RulePolicy:
         damage_or_kill = self.enemy_health.keys() - health.keys() or any(
             current < old for identifier, current in health.items()
             if current is not None and (old := self.enemy_health.get(identifier)) is not None)
+        if not clearing and health:
+            self.no_damage_steps = 0 if damage_or_kill else self.no_damage_steps + 1
         if damage_or_kill:
             self.idle_decisions = self.escape_steps = 0
             self.blocked_firing_goals.clear()
             self.goal_stalled = 0
+            self.distant_goal = None
+            self.distant_index = 0
+            self.distant_positions.clear()
+            self.distant_idle = 0
         elif stationary or oscillating:
             self.idle_decisions += 1
         else:
@@ -179,6 +224,8 @@ class RulePolicy:
             if (previous is not None and previous.hit == selected.hit
                     and (following_route or state.captured_at < self.keep_until and previous.utility >= selected.utility - 12)):
                 selected = previous
+            if self.no_damage_steps >= 60 and not selected.hit:
+                selected = min(shots, key=lambda shot: math.dist(position, shot.target.box.center))
             if selected.target.identifier != self.target_id:
                 self.target_id, self.keep_until = selected.target.identifier, state.captured_at + .18
             target = selected.target
@@ -315,8 +362,10 @@ class RulePolicy:
         # a stationary final enemy to walk into a reachable firing line.
         routing = False
         escaping = False
+        distant_recovery = state.tile_size > 0 and self.no_damage_steps >= 150
+        takeover = distant_recovery or (self.no_damage_steps >= 60 and selected is not None and not selected.hit)
         stuck_push = stationary and self.last_move is not Direction.STOP
-        if attack_mode and (oscillating or stuck_push) and self.idle_decisions >= 10 and not self.escape_steps:
+        if not takeover and attack_mode and (oscillating or stuck_push) and self.idle_decisions >= 10 and not self.escape_steps:
             # Leave the repeated segment or blocked wall sideways when possible.
             # Blacklist the active firing goal so we do not immediately route back into the same corner.
             if self.firing_goal is not None:
@@ -339,18 +388,22 @@ class RulePolicy:
                 self.escape_steps = 3
                 self.idle_decisions = 0
                 self.next_firing_search = 0.0
+        if takeover:
+            self.escape_steps = 0
         if self.escape_steps:
             if attack_mode and rule_score(self.escape_move, command_seconds) != -float("inf"):
                 move, blocked, escaping = self.escape_move, False, True
                 self.escape_steps -= 1
             else:
                 self.escape_steps = 0
-        if not escaping and attack_mode and not selected.hit and state.tile_size > 0:
+        if (not escaping and not distant_recovery and (attack_mode or takeover)
+                and selected is not None and not selected.hit and state.tile_size > 0):
             if self.firing_target != target.identifier:
                 self.firing_goal = None
                 self.firing_target = target.identifier
                 self.blocked_firing_goals.clear()
                 self.goal_closest, self.goal_stalled = math.inf, 0
+                self.next_firing_search = 0.0
             if self.firing_goal is not None:
                 goal_distance = math.dist((x, y), self.firing_goal)
                 cell = int(x // state.tile_size), int(y // state.tile_size)
@@ -388,11 +441,21 @@ class RulePolicy:
                                     clearance=movement_clearance, arrival_radius=0)
                 # Follow one short command before re-reading the native state;
                 # requiring a straight .25s path rejects valid corner turns.
-                if route.move is not Direction.STOP and rule_score(route.move, command_seconds) != -float("inf"):
+                metrics = geometry(route.move, command_seconds)
+                if route.move is not Direction.STOP and metrics is not None and metrics[0] > 0:
                     move, blocked, routing = route.move, False, True
         else:
             self.firing_goal = None
             self.goal_closest, self.goal_stalled = math.inf, 0
+        if distant_recovery:
+            route = self._distant_route(state, movement_clearance, command_seconds, geometry)
+            if route is not None:
+                move, blocked, routing = route.move, False, True
+        if takeover and not routing:
+            safe_short = [(direction, metrics) for direction in Direction if direction is not Direction.STOP
+                          and (metrics := geometry(direction, command_seconds)) is not None and metrics[0] > 0]
+            if safe_short:
+                move, blocked = max(safe_short, key=lambda entry: entry[1][:2])[0], False
         # Ten unchanged native observations (~0.5s at the default cadence)
         # trigger active rule recovery.
         recovering = False
@@ -410,9 +473,13 @@ class RulePolicy:
             reason = "idle recovery: active safe movement; " + reason
         if escaping:
             reason = "oscillation recovery: move out of repeated path; " + reason
-        if routing:
+        if distant_recovery:
+            reason = f"distant recovery; waypoint={self.distant_goal}" + (f"; {route.reason}" if routing else "")
+        elif routing:
             reason += (f"; target={target.identifier}, health={target.health}, firing_goal={self.firing_goal}; "
                        + route.reason)
+        if takeover:
+            reason = f"no-damage recovery ({self.no_damage_steps} steps); " + reason
         emergency = (held in (4, 9) and can_use and native["scalars"][10] <= 0
                      and distance <= player.box.radius * .35 and ttc <= .06
                      and max(context.clearance) <= 0
@@ -435,7 +502,7 @@ class RulePolicy:
                             adjusted_aim = shifted[0].direction if shifted[0].hit else Direction.STOP
                 aims[direction] = adjusted_aim
             shot = aims[direction]
-            return Action(direction, shot, valid_for=command_seconds if routing or escaping else .12,
+            return Action(direction, shot, valid_for=command_seconds if routing or escaping or takeover else .12,
                           reason=reason + ("; no predicted clear hit" if shot is Direction.STOP else ""),
                           use_item=use_item)
 
@@ -447,6 +514,9 @@ class RulePolicy:
             action = self._recover_exit(state, action_for(move, auto_use), command_seconds, progression, safe_escape)
             return TacticalDecision((action,), context)
         safe = {d: p for d, p in positions.items() if p is not None and p[0] > 0}
+        if takeover:
+            fixed = action_for(move, auto_use)
+            return TacticalDecision((fixed,), context, replace(fixed, use_item=baseline_use))
         if blocked or routing or escaping or recovering or not safe:
             fixed = action_for(move, auto_use)
             baseline = replace(fixed, use_item=baseline_use)

@@ -100,27 +100,11 @@ class ShopDecision:
 
     def _approach(self, state, offers, coins, command_seconds, priority):
         if self.choice is None:
-            scalars = state.native["scalars"]
-            available = [o for o in offers if o["kind"] in self.ITEMS
-                         and (o["kind"], o["x"], o["y"]) not in self.excluded]
-            affordable = [o for o in available if 0 <= o["price"] <= coins
-                          and (o["kind"] != 5 or scalars[0] <= 1)]
-            next_damage_price = min((o["price"] for o in available
-                                     if o["kind"] in self.DAMAGE_KINDS and o["price"] > coins), default=None)
-            skip_reason = "no affordable supported upgrade"
-            if next_damage_price is not None and coins >= next_damage_price * 0.5:
-                reserve = next_damage_price * 0.5
-                first_upgrades = set()
-                if scalars[9] == 0:
-                    first_upgrades.add(0)
-                if scalars[2] > 0 and scalars[8] == 0:
-                    first_upgrades.add(3)
-                affordable = [o for o in affordable if o["kind"] == 5
-                              or (o["kind"] in first_upgrades and coins - o["price"] >= reserve)]
-                skip_reason = f"saving coins for bullet damage (price={next_damage_price}, coins={coins})"
+            affordable = [o for o in offers if o["kind"] in self.ITEMS and 0 <= o["price"] <= coins
+                          and (o["kind"], o["x"], o["y"]) not in self.excluded]
             if not affordable:
                 route = self._leave_shop(state, offers)
-                return replace(route, reason=f"shop skip: {skip_reason}; follow exit; {route.reason}"), ""
+                return replace(route, reason=f"shop skip: no affordable supported upgrade; follow exit; {route.reason}"), ""
             selected = max(affordable, key=priority)
             self.choice = selected["kind"], selected["x"], selected["y"], coins
         kind, x, y, _ = self.choice

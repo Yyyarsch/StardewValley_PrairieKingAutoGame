@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import sys
 import time
@@ -23,6 +24,7 @@ TOTAL_STAGES = 13  # The original campaign reports global whichWave values 0 thr
 TRAIN_LOG = "train.log"
 MAX_NAVIGATION_RETRIES = 3
 MIN_TIMESTEPS, MAX_TIMESTEPS = 10000, 10000000
+ARCHIVE_RETENTION_STEPS = 500000
 CHECKPOINT_SCHEMA = 4
 OPERATIONAL_SETTINGS = frozenset(("total_timesteps", "save_freq", "min_available_mb", "max_tree_rss_mb"))
 
@@ -262,6 +264,47 @@ def copy_checkpoint(source, archive):
     commit_checkpoint(archive)
 
 
+def prune_archived_checkpoints(output, current_steps, retention_steps=ARCHIVE_RETENTION_STEPS):
+    """Remove archived runs/*/step_*.zip older than current_steps - retention_steps."""
+    cutoff = current_steps - retention_steps
+    runs_root = output / "runs"
+    if cutoff <= 0 or not runs_root.is_dir():
+        return 0
+    removed = 0
+    for run_dir in sorted(runs_root.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        remaining_steps = 0
+        for archive in sorted(run_dir.glob("step_*.zip")):
+            match = re.fullmatch(r"step_(\d+)\.zip", archive.name)
+            if not match:
+                continue
+            if int(match.group(1)) < cutoff:
+                archive.unlink(missing_ok=True)
+                archive.with_suffix(".json").unlink(missing_ok=True)
+                removed += 1
+            else:
+                remaining_steps += 1
+        if remaining_steps == 0:
+            start_zip = run_dir / "start.zip"
+            start_json = run_dir / "start.json"
+            if start_zip.is_file() and start_json.is_file():
+                try:
+                    start_steps = json.loads(start_json.read_text(encoding="utf-8")).get("num_timesteps", cutoff)
+                except (OSError, ValueError):
+                    start_steps = cutoff
+                if type(start_steps) is int and start_steps < cutoff:
+                    start_zip.unlink(missing_ok=True)
+                    start_json.unlink(missing_ok=True)
+                    removed += 1
+            try:
+                if not any(run_dir.iterdir()):
+                    run_dir.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
 def record_episode(output, report):
     entry = {"recorded_at": datetime.now(timezone.utc).isoformat(), **report}
     with (output / "episodes.jsonl").open("a", encoding="utf-8") as stream:
@@ -454,6 +497,10 @@ def run_training(args, config, output, parser):
                 if not path.is_file():
                     copy_checkpoint(output / "latest.zip", path)
                     print(f"[RL archived] {path}", flush=True)
+                    pruned = prune_archived_checkpoints(output, self.steps)
+                    if pruned:
+                        print(f"[RL pruned] removed {pruned} archived checkpoint(s) older than {self.steps - ARCHIVE_RETENTION_STEPS} steps",
+                              flush=True)
 
         def commit_update(self):
             if not self.updating:

@@ -336,10 +336,13 @@ class OriginalGameEnv(gym.Env):
 
     def _raise_stall(self, progress, position, reason):
         self.navigation_stalled = True
+        enemies = [(enemy["id"], enemy["kind"], enemy["health"], enemy["x"], enemy["y"])
+                   for enemy in self.raw["enemies"][:8]]
         raise NavigationStalled(
             f"Original progression stalled: no native progress for {progress.idle_steps} requests; "
             f"phase={self.raw['guidance']['phase']}; level={self.raw['scalars'][2:4]}; "
-            f"position={position}; reason={reason}")
+            f"position={position}; reason={reason}; enemies(id,kind,hp,x,y)={enemies}; "
+            f"exit={self.raw['guidance'].get('exit')}")
 
     def _account(self, before, events):
         terms = {key: self.weights[key] * events[key] for key in self.weights if key in EVENT_KEYS}
