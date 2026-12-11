@@ -84,8 +84,9 @@ def load_config(value="real_game"):
         if type(env[key]) is not int or not low <= env[key] <= high:
             raise ValueError(f"Invalid original environment setting: {key}")
     signs = {"victory": 1, "pre_final_boss": 1, "deathless_bonus": 1, "stage_cleared": 1,
-             "life_lost": -1, "game_over": -1, "damage_dealt": 1, "kills": 1, "items_picked": 1,
-             "missed_items": -1, "coin_value": 1, "missed_coin_value": -1, "items_used": 0, "seconds": -1}
+             "stage_deathless_bonus": 1, "life_lost": -1, "game_over": -1, "damage_dealt": 1,
+             "kills": 1, "items_picked": 1, "missed_items": -1, "coin_value": 1,
+             "missed_coin_value": -1, "items_used": 0, "seconds": -1}
     if type(config["rewards"]) is not dict or set(config["rewards"]) != set(signs):
         raise ValueError("Incomplete original event rewards")
     for key, value in config["rewards"].items():

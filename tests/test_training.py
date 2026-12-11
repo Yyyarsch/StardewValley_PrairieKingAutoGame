@@ -30,7 +30,7 @@ class StartupTests(unittest.TestCase):
     def test_default_uses_tactics_and_a_separate_output(self):
         config, output = load_config()
         self.assertEqual(config["startup"], {"resume": "auto"})
-        self.assertEqual((config["schema"], output.name), (7, "original_tactical_ppo_v2"))
+        self.assertEqual((config["schema"], output.name), (7, "original_tactical_ppo_v3"))
         self.assertEqual(config["min_available_mb"], 512)
         self.assertEqual(config["total_timesteps"], 300000)
         self.assertEqual(config["net_arch"], {"pi": [128, 128], "vf": [256, 256]})
@@ -349,6 +349,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
                      "mean_stages_reached": 13.0, "mean_lives_lost": 2.0, "mean_return": 5.0,
                      "item_pickup_rate": 0.5, "goal_seconds_by_seed": {2000000: 100.0}}
         cases = (
+            ({"pre_final_boss_rate": 0.9, "deathless_pre_final_boss_rate": 1.0}, None),
             ({"deathless_pre_final_boss_rate": 1.0, "goal_seconds_by_seed": {2000000: 120.0}},
              "deathless_pre_final_boss_rate"),
             ({"mean_lives_lost": 3.0, "item_pickup_rate": 1.0, "mean_return": 100.0}, None),
@@ -362,6 +363,9 @@ class CheckpointRecoveryTests(unittest.TestCase):
         for changes, reason in cases:
             with self.subTest(changes=changes):
                 self.assertEqual(promotion_reason(reference, {**reference, **changes}), reason)
+        self.assertEqual(promotion_reason({**reference, "pre_final_boss_rate": 0.8, "deathless_pre_final_boss_rate": 0.5},
+                                          {**reference, "pre_final_boss_rate": 0.9, "deathless_pre_final_boss_rate": 0.0}),
+                         "pre_final_boss_rate")
 
     def test_evaluation_publishes_only_a_winner_against_the_rule_baseline(self):
         from prairieking_training import evaluate as evaluation
@@ -1200,7 +1204,7 @@ class OriginalTransitionTests(unittest.TestCase):
         self.assertEqual(env.connection.request.call_args_list[1].args[0]["action"], [2, 0, 0])
         self.assertAlmostEqual(info["seconds"], .1)
         cost_units = .05 + .05**2 / 120
-        self.assertAlmostEqual(reward, .12 + 3.0 - .05 * cost_units)
+        self.assertAlmostEqual(reward, 4 * .008 + 10.0 + 6.0 - .04 * cost_units)
         self.assertEqual(info["reward_terms"]["missed_items"], 0)
         self.assertEqual(env.episode_reward_terms["missed_items"], -.15)
         self.assertLess(env.episode_reward_terms["seconds"], info["reward_terms"]["seconds"])
@@ -1235,7 +1239,7 @@ class OriginalTransitionTests(unittest.TestCase):
         _, reward, done, _, info = env.step(TacticalAction.BALANCED)
         self.assertFalse(done)
         self.assertEqual((env.steps, info["navigation_steps"], env.connection.request.call_count), (1, 1, 2))
-        self.assertAlmostEqual(reward, .15 - .05 * (.05 + .05**2 / 120))
+        self.assertAlmostEqual(reward, 5 * .008 - .04 * (.05 + .05**2 / 120))
 
     def test_reset_advances_forced_start_before_first_policy_input(self):
         waiting = self.reply(1, "battle", [0, 0, 0])
@@ -1384,11 +1388,11 @@ class OriginalTransitionTests(unittest.TestCase):
         _, reward, terminated, truncated, info = env.step(TacticalAction.BALANCED)
         self.assertTrue(terminated and not truncated)
         self.assertEqual(info["navigation_steps"], 1)
-        self.assertEqual(info["reward_terms"]["life_lost"], -20.0)
-        self.assertEqual(info["reward_terms"]["game_over"], -10.0)
+        self.assertEqual(info["reward_terms"]["life_lost"], -12.0)
+        self.assertEqual(info["reward_terms"]["game_over"], -40.0)
         self.assertEqual(info["reward_terms"]["missed_items"], 0)
         self.assertEqual(info["episode"]["reward_terms"]["missed_items"], -.15)
-        self.assertAlmostEqual(reward, -30.0 + info["reward_terms"]["seconds"])
+        self.assertAlmostEqual(reward, -52.0 + info["reward_terms"]["seconds"])
 
     def test_delayed_boss_goal_preserves_terminal_bonus_and_life_loss(self):
         for lives_lost in (0, 1):
@@ -1400,10 +1404,10 @@ class OriginalTransitionTests(unittest.TestCase):
                 _, reward, terminated, truncated, info = env.step(TacticalAction.BALANCED)
                 self.assertTrue(terminated and not truncated)
                 self.assertEqual(info["navigation_steps"], 1)
-                self.assertEqual(info["reward_terms"]["pre_final_boss"], 30)
-                self.assertEqual(info["reward_terms"]["deathless_bonus"], 0 if lives_lost else 20)
-                self.assertEqual(info["reward_terms"]["life_lost"], -20 * lives_lost)
-                self.assertAlmostEqual(reward, (10 if lives_lost else 50) + info["reward_terms"]["seconds"])
+                self.assertEqual(info["reward_terms"]["pre_final_boss"], 80)
+                self.assertEqual(info["reward_terms"]["deathless_bonus"], 0 if lives_lost else 40)
+                self.assertEqual(info["reward_terms"]["life_lost"], -12 * lives_lost)
+                self.assertAlmostEqual(reward, (68 if lives_lost else 120) + info["reward_terms"]["seconds"])
 
     def test_evaluate_without_model_uses_rule_item_actions(self):
         from prairieking_training.evaluate import evaluate
@@ -1430,11 +1434,11 @@ class OriginalTransitionTests(unittest.TestCase):
         self.assertTrue(done)
         report = info["episode"]
         terms = report["reward_terms"]
-        self.assertAlmostEqual(terms["kills"], .04)
-        self.assertAlmostEqual(terms["items_picked"], .40)
-        self.assertAlmostEqual(terms["life_lost"], -20.0)
-        self.assertAlmostEqual(terms["game_over"], -10.0)
-        self.assertAlmostEqual(terms["seconds"], -.05 * (.1 + .1**2 / 120))
+        self.assertAlmostEqual(terms["kills"], .02)
+        self.assertAlmostEqual(terms["items_picked"], .35)
+        self.assertAlmostEqual(terms["life_lost"], -12.0)
+        self.assertAlmostEqual(terms["game_over"], -40.0)
+        self.assertAlmostEqual(terms["seconds"], -.04 * (.1 + .1**2 / 120))
         self.assertAlmostEqual(sum(terms.values()), report["r"])
 
     def test_progression_item_detour_and_deathless_rewards(self):
@@ -1449,11 +1453,22 @@ class OriginalTransitionTests(unittest.TestCase):
         injured = self.reply(1, "battle", [0, 0, 0], pre_final_boss=1, life_lost=1)
         clean_reward, injured_reward = (
             self.environment([packet]).step(TacticalAction.BALANCED)[1] for packet in (clean, injured))
-        self.assertAlmostEqual(clean_reward - injured_reward, 40.0)
+        self.assertAlmostEqual(clean_reward - injured_reward, 52.0)
         env = self.environment([clean])
         env.episode_events["life_lost"] = 1
         _, _, _, _, info = env.step(TacticalAction.BALANCED)
         self.assertEqual(info["reward_terms"]["deathless_bonus"], 0)
+        # Per-stage deathless bonus resets on each stage clear.
+        stage_env = self.environment([
+            self.reply(1, "battle", [0, 0, 0], life_lost=1),
+            self.reply(2, "battle", [0, 0, 0], stage_cleared=1),
+            self.reply(3, "battle", [0, 0, 0], stage_cleared=1),
+        ])
+        stage_env.step(TacticalAction.BALANCED)
+        _, _, _, _, injured_clear = stage_env.step(TacticalAction.BALANCED)
+        _, _, _, _, clean_clear = stage_env.step(TacticalAction.BALANCED)
+        self.assertEqual(injured_clear["reward_terms"]["stage_deathless_bonus"], 0.0)
+        self.assertEqual(clean_clear["reward_terms"]["stage_deathless_bonus"], 6.0)
 
     def test_danger_shaping_uses_discounted_potential_across_decisions(self):
         env = self.environment([self.reply(1, "battle", [0, 0, 0]),

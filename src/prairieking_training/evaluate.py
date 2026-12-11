@@ -101,26 +101,39 @@ def compare_reports(previous, current):
 
 def promotion_reason(reference, candidate):
     stall_rate = candidate.get("stall_rate", 0.0)
-    if stall_rate > 0 and stall_rate >= reference.get("stall_rate", 0.0):
+    reference_stall = reference.get("stall_rate", 0.0)
+    if stall_rate > 0 and stall_rate >= reference_stall:
         return None
     change = compare_reports(reference, candidate)
-    deathless = change["deathless_pre_final_boss_rate_delta"]
     if change["stall_rate_delta"] < 0 and (
-            deathless < 0 or change["pre_final_boss_rate_delta"] < 0
+            change["pre_final_boss_rate_delta"] < 0
+            or change["deathless_pre_final_boss_rate_delta"] < 0
             or change["mean_stages_reached_delta"] < 0 or change["mean_lives_lost_delta"] > 0):
         return None
-    if deathless:
-        return "deathless_pre_final_boss_rate" if deathless > 0 else None
 
+    # Clear rate is the top criterion, zero-death clear rate second.
     goal_rate = change["pre_final_boss_rate_delta"]
-    progress = change["mean_stages_reached_delta"]
-    if goal_rate < 0 or progress < 0:
-        return None
-    lives = change["mean_lives_lost_delta"]
-    if lives:
-        return "mean_lives_lost" if lives < 0 else None
     if goal_rate > 0:
         return "pre_final_boss_rate"
+    if goal_rate < 0:
+        return None
+
+    deathless = change["deathless_pre_final_boss_rate_delta"]
+    if deathless > 0:
+        return "deathless_pre_final_boss_rate"
+    if deathless < 0:
+        return None
+
+    progress = change["mean_stages_reached_delta"]
+    if progress < 0:
+        return None
+
+    lives = change["mean_lives_lost_delta"]
+    if lives > 0:
+        return None
+    if lives < 0:
+        return "mean_lives_lost"
+
     if progress > 0:
         return "mean_stages_reached"
 

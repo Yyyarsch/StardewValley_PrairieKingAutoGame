@@ -293,10 +293,22 @@ class RulePolicy:
             if metrics is None:
                 return -math.inf
             clearance, future_clearance, endpoint_x, endpoint_y = metrics
-            edge = min(endpoint_x, endpoint_y, state.width - endpoint_x,
-                       state.height - endpoint_y)
+            edge_x = min(endpoint_x, state.width - endpoint_x)
+            edge_y = min(endpoint_y, state.height - endpoint_y)
+            edge = min(edge_x, edge_y)
+            # Mid-range anti-surround repulsion. Predict each threat half a
+            # second ahead and punish candidate spots a closing cluster is
+            # aiming at, so a surrounded player orbits open ground instead of
+            # being herded into a corner.
+            crowd_penalty = sum(max(0.0, 180.0 - (math.hypot(
+                endpoint_x - (th.box.center[0] + th.vx * 0.5),
+                endpoint_y - (th.box.center[1] + th.vy * 0.5))
+                - player.box.radius - th.box.radius)) for th in threats)
             distance = math.dist((endpoint_x, endpoint_y), pursuit.box.center) if pursuit is not None else 0.0
-            safety_score = clearance + future_clearance * 0.3 + min(edge, 80) * 0.08
+            # Wall and corner clearance matter most while dodging: weigh them up
+            # so danger avoidance favours open lanes over being trapped against a wall.
+            safety_score = (clearance + future_clearance * 0.3 + min(edge, 96) * 0.12
+                            + min(edge_x + edge_y, 240) * 0.06 - crowd_penalty * 0.18)
             # All styles share the same collision floor. When already in contact,
             # only the safety recovery selector can steer along an unsafe path.
             if mode is TacticalAction.KITE_CENTER:
@@ -480,10 +492,15 @@ class RulePolicy:
                        + route.reason)
         if takeover:
             reason = f"no-damage recovery ({self.no_damage_steps} steps); " + reason
-        emergency = (held in (4, 9) and can_use and native["scalars"][10] <= 0
-                     and distance <= player.box.radius * .35 and ttc <= .06
-                     and max(context.clearance) <= 0
-                     and (held == 9 or bool(state.enemies)))
+        # Use an emergency survival item early, before a near-miss or a closing
+        # crowd can trap the player. Every survival / clear / speed item counts,
+        # provided no timed buff is active and there is an actual threat.
+        threatened = bool(state.enemies) or (held == 9 and bool(state.bullets))
+        near_contact = ttc <= 0.20 and distance <= player.box.radius * 2.5
+        surrounded = (sum(math.dist((x, y), enemy.box.center) <= 120 for enemy in state.enemies) >= 3
+                      and sum(c > 0 for c in context.clearance) <= 2)
+        emergency = (can_use and held in (1, 2, 3, 4, 7, 9) and native["scalars"][10] <= 0
+                     and threatened and (near_contact or surrounded))
         auto_use = can_use and (held == 8 or emergency)
         aims = {}
 

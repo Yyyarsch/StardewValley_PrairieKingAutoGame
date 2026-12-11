@@ -19,7 +19,7 @@ EVENT_KEYS = frozenset({
     "life_lost", "kills", "damage_dealt", "stage_cleared", "coin_value", "items_picked", "items_used",
     "missed_coin_value", "missed_items", "kill_latency_sum", "seconds", "victory", "game_over", "pre_final_boss",
 })
-OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus")
+OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus", "stage_deathless_bonus")
 
 class RuleController:
     """Adapt actual native fields to the same rules used by the desktop."""
@@ -248,6 +248,7 @@ class NavigationStalled(RuntimeError):
 
 class OriginalGameEnv(gym.Env):
     metadata = {"render_modes": []}  # Original game owns its actual window/graphics.
+    stage_life_lost = 0
 
     def __init__(self, settings, weights, index=0, check_resources=None, *, gamma=.998, baseline=False,
                  expected_engine=None):
@@ -265,6 +266,7 @@ class OriginalGameEnv(gym.Env):
         self.navigation_stalled = False
         self.progress = None
         self.levels = set()
+        self.stage_life_lost = 0
         self.progression = RuleController(settings["action_repeat"] / 60)
         self.action_space = spaces.Discrete(len(TacticalAction))
         self.observation_space = spaces.Box(-1, 1, shape=(OBSERVATION_SIZE,), dtype=np.float32)
@@ -292,6 +294,7 @@ class OriginalGameEnv(gym.Env):
         if options:
             raise ValueError("Real resets always start a new original game")
         self.levels = set()
+        self.stage_life_lost = 0
         self.room_key = None
         self.room_elapsed_seconds = 0.0
         self.last_shop_reason = None
@@ -350,6 +353,13 @@ class OriginalGameEnv(gym.Env):
         goal = events["pre_final_boss"] or events["victory"]
         deathless = goal and not (self.episode_events["life_lost"] or events["life_lost"])
         terms["deathless_bonus"] = self.weights["deathless_bonus"] if deathless else 0.0
+        self.stage_life_lost += events["life_lost"]
+        if events["stage_cleared"] > 0:
+            terms["stage_deathless_bonus"] = (self.weights["stage_deathless_bonus"] * events["stage_cleared"]
+                                              if self.stage_life_lost == 0 else 0.0)
+            self.stage_life_lost = 0
+        else:
+            terms["stage_deathless_bonus"] = 0.0
         for key, value in terms.items():
             self.episode_reward_terms[key] += value
         for key, value in events.items():
