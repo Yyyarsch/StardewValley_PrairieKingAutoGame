@@ -19,14 +19,14 @@ RULE_PARAM_BOUNDS = {
 
 @dataclass(frozen=True)
 class RuleParams:
-    close_threat_weight: float = .16
-    closing_speed_weight: float = .03
-    crowd_radius: float = 230.
-    crowd_weight: float = .24
+    close_threat_weight: float = .1764
+    closing_speed_weight: float = .0279
+    crowd_radius: float = 223.5
+    crowd_weight: float = .2638
     swarm_edge_weight: float = .22
-    swarm_center_weight: float = .12
-    balanced_near_loot: float = .35
-    bullet_gap_weight: float = .45
+    swarm_center_weight: float = .0026
+    balanced_near_loot: float = .4141
+    bullet_gap_weight: float = .4347
 
     def __post_init__(self):
         for key, (low, high) in RULE_PARAM_BOUNDS.items():
