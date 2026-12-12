@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from prairieking.ballistics import Shot, overlap_time, solutions
-from prairieking.navigation import exit_action, firing_destination
+from prairieking.navigation import can_hit_from, exit_action, firing_destination
 from prairieking.policy import RulePolicy
 from prairieking.state import Box, Combat, TacticalAction, Direction, GameState, Scene, Track
 
@@ -52,6 +52,73 @@ class ShootingTests(unittest.TestCase):
                          obstacles=(wall,), shot_obstacles=(wall,), tile_size=48,
                          combat=Combat(108, 348, 0, .3, 1, 180, 120, patterns))
 
+    def test_closing_heavy_enemy_outscores_distant_one_hit_target(self):
+        base = self.blocked_state()
+        close = Track(2, "enemy", Box(156, 336, 48, 48), 1, vx=-120, health=4)
+        far = Track(3, "enemy", Box(96, 111, 48, 48), 1, health=1)
+        arena = replace(base, enemies=(far, close), obstacles=(), shot_obstacles=())
+        near_shot, far_shot = solutions(arena, 0)
+        self.assertTrue(near_shot.hit and far_shot.hit)
+        self.assertGreater(near_shot.utility, far_shot.utility)
+        self.assertIs(RulePolicy().choose(arena, age=0).aim, Direction.RIGHT)
+        covered = replace(arena, shot_obstacles=(Box(137, 310, 8, 100),))
+        self.assertIs(RulePolicy().choose(covered, age=0).aim, Direction.UP)
+
+    def test_close_threat_bonus_is_capped_and_respects_cover(self):
+        base = self.blocked_state()
+        close = Track(2, "enemy", Box(156, 336, 48, 48), 1, vx=-120, health=4)
+        far = Track(3, "enemy", Box(96, 111, 48, 48), 1, health=1)
+        arena = replace(base, enemies=(far, close), obstacles=(), shot_obstacles=(Box(137, 310, 8, 100),))
+        low = solutions(arena, close_threat_weight=.04, closing_speed_weight=0)[0]
+        near, clear = solutions(arena, close_threat_weight=.40, closing_speed_weight=.12)
+        self.assertAlmostEqual(near.utility - low.utility, 65 - (280 - 60) * .04)
+        self.assertFalse(near.hit)
+        self.assertTrue(clear.hit)
+        self.assertGreater(clear.utility, near.utility)
+
+    def test_imminent_hit_breaks_route_lock_but_a_blocked_shot_does_not(self):
+        base = self.blocked_state()
+        old = base.enemies[0]
+        rush = Track(2, "enemy", Box(96, 276, 48, 48), 1, vy=120, health=4)
+        arena = replace(base, enemies=(old, rush), obstacles=(), shot_obstacles=())
+        for hit, expected in ((True, Direction.UP), (False, Direction.RIGHT)):
+            policy = RulePolicy()
+            policy.run_key = arena.run_key
+            policy.target_id = policy.firing_target = old.identifier
+            policy.firing_goal = (240, 360)
+            policy.keep_until = arena.captured_at + .18
+            shots = (Shot(old, Direction.RIGHT, True, 0, 1, 100),
+                     Shot(rush, Direction.UP, hit, 0, .05, 99 if hit else 200))
+            with patch("prairieking.policy.solutions", return_value=shots):
+                self.assertIs(policy.choose(arena, age=0).aim, expected)
+
+    def test_balanced_collects_only_nearby_drops_without_losing_clearance(self):
+        base = self.blocked_state()
+        near = replace(base.enemies[0], box=Box(192, 336, 48, 48))
+        arena = replace(base, enemies=(near,), obstacles=(), shot_obstacles=())
+
+        def move(x, y, tactic=TacticalAction.BALANCED):
+            coin = Track(3, "coin", Box(x - 6, y - 6, 12, 12), 1)
+            state = replace(arena, coins=(coin,))
+            return RulePolicy().choose(state, age=0, tactic=tactic).move
+
+        with patch("prairieking.policy.alignment_error", return_value=0):
+            self.assertIs(move(120, 480), Direction.DOWN)
+            self.assertIsNot(move(120, 560), Direction.DOWN)
+            self.assertLessEqual(move(210, 360).value[0], 0)
+            for tactic in (TacticalAction.AGGRESSIVE_AIM, TacticalAction.PRIORITY_LOOT):
+                self.assertIs(move(120, 480, tactic), move(120, 240, tactic))
+
+    def test_crowded_upper_edge_favours_open_centre_when_aim_is_equal(self):
+        base = self.blocked_state()
+        enemies = tuple(Track(i, "enemy", Box(x - 24, 99, 48, 48), 1)
+                        for i, x in enumerate((60, 708, 748), 1))
+        arena = replace(base, player=replace(base.player, box=Box(372, 111, 24, 24)),
+                        combat=replace(base.combat, sprite_x=372, sprite_y=111),
+                        obstacles=(), shot_obstacles=(), enemies=enemies)
+        with patch("prairieking.policy.alignment_error", return_value=0):
+            self.assertIs(RulePolicy().choose(arena, age=0).move, Direction.DOWN)
+
     def test_blocked_last_enemy_gets_reachable_firing_position(self):
         state = self.blocked_state()
         target = state.enemies[0]
@@ -63,6 +130,179 @@ class ShootingTests(unittest.TestCase):
         action = RulePolicy().choose(state, age=0)
         self.assertIsNot(action.move, Direction.STOP)
         self.assertIn("route around blockers", action.reason)
+
+    def test_fast_bullet_crosses_between_clear_samples(self):
+        # Relative speed 660 px/s. At both 0 and 125 ms the boxes are clear.
+        bullet = Track(3, "bullet", Box(174, 356, 8, 8), 1, -480, 0)
+        state = replace(self.blocked_state(), bullets=(bullet,), obstacles=(), shot_obstacles=())
+        context = RulePolicy().plan(state, age=0).context
+        right = list(Direction)[1:].index(Direction.RIGHT)
+        self.assertLess(context.clearance[right], 0)
+
+    def test_fast_bullet_between_samples_triggers_perpendicular_dodge(self):
+        bullet = Track(3, "bullet", Box(152, 370, 8, 8), 1, -600, 0)
+        state = replace(self.blocked_state(), enemies=(), bullets=(bullet,), obstacles=())
+        player = state.player.box
+        for t in (0, .125, .25):
+            self.assertGreater(abs(36 + bullet.vx * t), player.radius + bullet.box.radius)
+        self.assertEqual(bullet.box.center[0] + bullet.vx * .06, player.center[0])
+        self.assertLess(bullet.box.y, player.y + player.height)
+        decision = RulePolicy().plan(state, age=0)
+        self.assertLessEqual(decision.context.threat_ttc, .06)
+        self.assertIs(decision.action_for(TacticalAction.BALANCED).move, Direction.UP)
+
+    def test_safe_loot_gate_blocks_greedy_loot_under_midrange_pressure(self):
+        base = self.blocked_state()
+        far = replace(base.enemies[0], box=Box(432, 336, 48, 48))
+        near = replace(far, box=Box(192, 336, 48, 48))
+        coin = Track(2, "coin", Box(114, 494, 12, 12), 1)
+        # Passes the .40s firing check but crosses the player's centre at .49s.
+        incoming = Track(3, "bullet", Box(116, 62, 8, 8), 1, 0, 600)
+        arena = replace(base, enemies=(far,), obstacles=(), shot_obstacles=())
+
+        def move(state):
+            decision = RulePolicy().plan(state, age=0)
+            self.assertTrue(decision.context.attack_mode)
+            return decision.action_for(TacticalAction.PRIORITY_LOOT).move
+
+        for state in (replace(arena, enemies=(near,)), replace(arena, bullets=(incoming,))):
+            self.assertIs(move(replace(state, coins=(coin,))), move(state))
+        self.assertIs(move(replace(arena, coins=(coin,))), Direction.DOWN)
+        self.assertIsNot(move(arena), Direction.DOWN)
+
+    def test_safe_dodge_saves_item_unless_explicitly_requested(self):
+        bullet = Track(3, "bullet", Box(282, 356, 8, 8), 1, -600, 0)
+        native = {"held_item": 9, "effects": [0] * 11, "scalars": [0] * 28}
+        state = replace(self.blocked_state(), enemies=(), bullets=(bullet,), native=native)
+        decision = RulePolicy().plan(state, age=0)
+        self.assertGreater(decision.context.threat_ttc, .22)
+        self.assertGreater(sum(c > 0 for c in decision.context.clearance), 2)
+        for tactic in (None, TacticalAction.BALANCED):
+            action = decision.action_for(tactic)
+            self.assertNotEqual(action.move.value[1], 0)
+            self.assertFalse(action.use_item)
+        self.assertTrue(decision.action_for(TacticalAction.BALANCED_USE_NOW).use_item)
+
+    def test_urgent_sheriff_badge_triggers_on_imminent_bullet_and_two_exit_surround(self):
+        base = self.blocked_state()
+        bullet = Track(3, "bullet", Box(208, 356, 8, 8), 1, -600, 0)
+        enemies = tuple(replace(base.enemies[0], identifier=i, box=Box(x - 24, y - 24, 48, 48))
+                        for i, (x, y) in enumerate(((120, 302), (178, 360), (202, 294)), 1))
+        for kind in (9, 10):  # Smoke bomb and sheriff badge.
+            native = {"held_item": kind, "effects": [0] * 11, "scalars": [0] * 28}
+            incoming = replace(base, enemies=(), bullets=(bullet,), native=native)
+            trapped = replace(base, enemies=enemies, obstacles=(Box(74, 359, 2, 2),), native=native)
+            dodge = RulePolicy().plan(incoming, age=0)
+            crowd = RulePolicy().plan(trapped, age=0)
+            self.assertTrue(any(c > 0 for c in dodge.context.clearance))
+            self.assertLessEqual(dodge.context.threat_ttc, .14)
+            self.assertEqual(crowd.context.threat_ttc, float("inf"))
+            self.assertEqual(sum(c > 0 for c in crowd.context.clearance), 2)
+            for tactic in (None, TacticalAction.BALANCED):
+                self.assertTrue(dodge.action_for(tactic).use_item)
+                self.assertTrue(crowd.action_for(tactic).use_item)
+            native["effects"][kind] = 100
+            self.assertFalse(RulePolicy().plan(incoming, age=0).action_for(TacticalAction.BALANCED).use_item)
+            native["effects"][kind] = 0
+            native["scalars"][10] = 100
+            self.assertFalse(RulePolicy().plan(trapped, age=0).action_for(TacticalAction.BALANCED).use_item)
+
+    def test_fast_bullet_triggers_emergency_item_before_near_contact(self):
+        bullet = Track(3, "bullet", Box(182, 356, 8, 8), 1, -600, 0)
+        native = {"held_item": 9, "effects": [0] * 11, "scalars": [0] * 28}
+        state = replace(self.blocked_state(), enemies=(), bullets=(bullet,), native=native)
+        decision = RulePolicy().plan(state, age=0)
+        self.assertFalse(any(c > 0 for c in decision.context.clearance))
+        self.assertGreater(decision.context.threat_distance, 2.5 * state.player.box.radius)
+        self.assertLessEqual(decision.context.threat_ttc, .14)
+        for tactic in (None, TacticalAction.BALANCED):
+            self.assertTrue(decision.action_for(tactic).use_item)
+        native["scalars"][10] = 100
+        self.assertFalse(RulePolicy().choose(state, age=0, tactic=TacticalAction.BALANCED).use_item)
+
+    def test_late_bullet_crossing_discourages_backpedalling(self):
+        # The bullet reaches the original centre at .45s and a leftward
+        # retreat at .525s. The short safety window alone favours retreat.
+        bullet = Track(3, "bullet", Box(386, 356, 8, 8), 1, -600, 0)
+        state = replace(self.blocked_state(), enemies=(), bullets=(bullet,), obstacles=())
+        decision = RulePolicy().plan(state, age=0)
+        self.assertEqual(decision.context.threat_ttc, float("inf"))
+        self.assertNotEqual(decision.action_for(TacticalAction.BALANCED).move.value[1], 0)
+
+    def test_short_route_checks_bullet_after_player_stops(self):
+        # The rightward step ends at x=129. The bullet crosses y=360
+        # between samples, after the command ends but before 250 ms.
+        bullet = Track(3, "bullet", Box(146, 266, 8, 8), 1, 0, 480)
+        state = replace(self.blocked_state(), bullets=(bullet,))
+        policy = RulePolicy()
+        policy.run_key = state.run_key
+        policy.no_damage_steps = 59
+        with patch("prairieking.policy.firing_destination", return_value=(216, 360)):
+            action = policy.choose(state, age=0, command_seconds=.05)
+        self.assertIn("no-damage recovery", action.reason)
+        self.assertIsNot(action.move, Direction.RIGHT)
+
+    def test_bullet_warning_precedes_collision_horizon_only_for_incoming_motion(self):
+        # Clear through .35s even moving right, but inside the box at .40s.
+        bullet = Track(3, "bullet", Box(608, 356, 8, 8), 1, -1200, 0)
+        state = replace(self.blocked_state(), bullets=(bullet,), obstacles=(), shot_obstacles=())
+        context = RulePolicy().plan(state, age=0).context
+        self.assertFalse(context.attack_mode)
+        self.assertTrue(all(gap > 0 for gap in context.clearance))
+        self.assertEqual(context.threat_ttc, float("inf"))
+        for harmless in (replace(bullet, vx=1200), replace(bullet, box=Box(642, 356, 8, 8))):
+            other = replace(state, bullets=(harmless,))
+            self.assertTrue(RulePolicy().plan(other, age=0).context.attack_mode)
+
+    def test_clear_boss_shot_still_moves_off_wall_and_keeps_firing(self):
+        base = self.blocked_state()
+        for kind in (-1, -2):
+            boss = replace(base.enemies[0], box=Box(0, 96, 48, 48), native_kind=kind)
+            state = replace(base, enemies=(boss,), obstacles=(), shot_obstacles=(),
+                            player=replace(base.player, box=Box(12, 348, 24, 24)),
+                            combat=replace(base.combat, sprite_x=12))
+            decision = RulePolicy().plan(state, age=0)
+            self.assertTrue(decision.context.clear_hit)
+            action = decision.action_for(TacticalAction.BALANCED)
+            self.assertEqual(action.move.value[0], 1)
+            self.assertIs(action.aim, Direction.UP)
+
+    def test_boss_prefers_open_midrange_lane_and_falls_back_on_narrow_map(self):
+        base = self.blocked_state()
+        boss = replace(base.enemies[0], box=Box(240, 336, 48, 48), native_kind=-1)
+        state = replace(base, enemies=(boss,), obstacles=(), shot_obstacles=())
+        self.assertTrue(can_hit_from(state, boss, (120, 360), 0))
+        self.assertEqual(firing_destination(state, boss), (72, 360))
+        self.assertEqual(firing_destination(state, replace(boss, native_kind=0)), (120, 360))
+        boss = replace(boss, box=Box(240, 0, 48, 48))
+        narrow = replace(state, width=288, height=96, enemies=(boss,),
+                         player=replace(state.player, box=Box(108, 12, 24, 24)),
+                         combat=replace(state.combat, sprite_y=12))
+        self.assertEqual(firing_destination(narrow, boss), (120, 24))
+
+    def test_boss_replans_only_invalid_lane_after_short_cooldown(self):
+        base = self.blocked_state()
+        for kind in (-1, -2):
+            with self.subTest(kind=kind):
+                policy = RulePolicy()
+                boss = replace(base.enemies[0], native_kind=kind)
+                state = replace(base, enemies=(boss,))
+                policy.plan(state, age=0)
+                goal = policy.firing_goal
+                self.assertIsNotNone(goal)
+                self.assertTrue(can_hit_from(state, boss, goal, 0))
+                policy.plan(replace(state, captured_at=100.05), age=0)
+                self.assertEqual(policy.firing_goal, goal)
+                moved = replace(boss, box=replace(boss.box, x=boss.box.x + 48))
+                state = replace(state, captured_at=100.10, enemies=(moved,))
+                self.assertFalse(can_hit_from(state, moved, goal, 0))
+                policy.plan(state, age=0)
+                self.assertIsNone(policy.firing_goal)
+                self.assertNotIn(goal, policy.blocked_firing_goals)
+                policy.plan(replace(state, captured_at=100.16), age=0)
+                self.assertIsNotNone(policy.firing_goal)
+                self.assertNotEqual(policy.firing_goal, goal)
+                self.assertTrue(can_hit_from(state, moved, policy.firing_goal, 0))
 
     def test_forced_firing_route_keeps_same_native_input_for_every_tactic(self):
         decision = RulePolicy().plan(self.blocked_state(), age=0)

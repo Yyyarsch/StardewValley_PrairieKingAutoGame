@@ -4,6 +4,7 @@ import json
 import math
 import socket
 import struct
+import sys
 import time
 
 import gymnasium as gym
@@ -11,7 +12,7 @@ from gymnasium import spaces
 import numpy as np
 
 from prairieking.real_observation import BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, bounded, encode_observation, validate_native
-from prairieking.policy import RulePolicy
+from prairieking.policy import RulePolicy, stationary_contact
 from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_velocity
 
 STALL_REQUESTS = 1200
@@ -19,17 +20,19 @@ EVENT_KEYS = frozenset({
     "life_lost", "kills", "damage_dealt", "stage_cleared", "coin_value", "items_picked", "items_used",
     "missed_coin_value", "missed_items", "kill_latency_sum", "seconds", "victory", "game_over", "pre_final_boss",
 })
-OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus", "stage_deathless_bonus")
+OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus",
+                 "stage_deathless_bonus", "stage_loot_bonus", "stage_speed_bonus", "clear_polish_bonus")
 
 class RuleController:
     """Adapt actual native fields to the same rules used by the desktop."""
 
-    def __init__(self, command_seconds=.05):
+    def __init__(self, command_seconds=.05, *, params=None):
+        self.params = params
         self.command_seconds = command_seconds
         self.reset()
 
     def reset(self):
-        self.policy = RulePolicy()
+        self.policy = RulePolicy(params=self.params)
         self.previous = None
         self.last_reason = "waiting for original state"
 
@@ -169,8 +172,8 @@ def validate_events(events):
     if (type(events) is not dict or events.keys() != EVENT_KEYS
             or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in events.values())):
         raise ValueError("Incomplete original-engine event report")
-    if any(events[key] % 1 for key in ("damage_dealt", "stage_cleared")):
-        raise ValueError("Native damage and stage receipts must be nonnegative integers")
+    if any(events[key] % 1 for key in ("damage_dealt", "stage_cleared", "life_lost")):
+        raise ValueError("Native damage, stage and life loss receipts must be nonnegative integers")
 
 
 def input_receipt(packet, action, ticks):
@@ -246,12 +249,42 @@ class NavigationStalled(RuntimeError):
     """The original game remains active but navigation made no progress."""
 
 
+def _likely_cause(state):
+    """Infer from the last visible boxes. The adapter only confirms the loss."""
+    player = state.player.box
+    x, y = player.center
+
+    def closest(tracks):
+        best = math.inf, math.inf, None
+        for track in tracks:
+            box = track.box
+            tx, ty = box.center
+            gap = math.hypot(max(0, abs(tx - x) - (player.width + box.width) / 2),
+                             max(0, abs(ty - y) - (player.height + box.height) / 2))
+            ttc = stationary_contact(player, track, .12)
+            if (ttc, gap) < best[:2]:
+                best = ttc, gap, track
+        return best
+
+    bullet_ttc, bullet_gap, _ = closest(state.bullets)
+    enemy_ttc, enemy_gap, enemy = closest(state.enemies)
+    enemy_cause = f"enemy_{int(enemy.native_kind)}" if enemy else "unknown"
+    # A missing prediction is infinity, never an equal-time impact.
+    if (bullet_ttc <= .12 or bullet_gap <= 24) and (
+            bullet_ttc <= min(.12, enemy_ttc) or bullet_gap <= enemy_gap):
+        return "bullet"
+    if enemy_ttc <= .12 or enemy_gap <= 24:
+        return enemy_cause
+    if min(bullet_gap, enemy_gap) <= 80:
+        return "bullet" if bullet_gap <= enemy_gap else enemy_cause
+    return "unknown"
+
+
 class OriginalGameEnv(gym.Env):
     metadata = {"render_modes": []}  # Original game owns its actual window/graphics.
-    stage_life_lost = 0
 
     def __init__(self, settings, weights, index=0, check_resources=None, *, gamma=.998, baseline=False,
-                 expected_engine=None):
+                 expected_engine=None, rule_params=None):
         super().__init__()
         self.settings, self.weights, self.gamma = settings, weights, gamma
         self.baseline = baseline
@@ -266,8 +299,7 @@ class OriginalGameEnv(gym.Env):
         self.navigation_stalled = False
         self.progress = None
         self.levels = set()
-        self.stage_life_lost = 0
-        self.progression = RuleController(settings["action_repeat"] / 60)
+        self.progression = RuleController(settings["action_repeat"] / 60, params=rule_params)
         self.action_space = spaces.Discrete(len(TacticalAction))
         self.observation_space = spaces.Box(-1, 1, shape=(OBSERVATION_SIZE,), dtype=np.float32)
 
@@ -294,7 +326,7 @@ class OriginalGameEnv(gym.Env):
         if options:
             raise ValueError("Real resets always start a new original game")
         self.levels = set()
-        self.stage_life_lost = 0
+        self._reset_stage()
         self.room_key = None
         self.room_elapsed_seconds = 0.0
         self.last_shop_reason = None
@@ -308,6 +340,7 @@ class OriginalGameEnv(gym.Env):
         self.progress = NavigationProgress(self.raw)
         self.steps, self.finished, self.policy_return = 0, False, 0.0
         self.episode_events = dict.fromkeys(EVENT_KEYS, 0)
+        self._deaths(reset=True)
         self.episode_reward_terms = dict.fromkeys((*self.weights, "danger_shaping"), 0.0)
         packet, _ = self._advance_rules(packet)
         if packet["terminated"]:
@@ -347,24 +380,70 @@ class OriginalGameEnv(gym.Env):
             f"position={position}; reason={reason}; enemies(id,kind,hp,x,y)={enemies}; "
             f"exit={self.raw['guidance'].get('exit')}")
 
+    def _reset_stage(self):
+        self.stage_life_lost = self.stage_items_picked = self.stage_missed_items = 0
+        self.stage_seconds = 0.0
+
     def _account(self, before, events):
-        terms = {key: self.weights[key] * events[key] for key in self.weights if key in EVENT_KEYS}
-        terms["seconds"] = self.weights["seconds"] * self.time_cost_units(before, events["seconds"])
-        goal = events["pre_final_boss"] or events["victory"]
-        deathless = goal and not (self.episode_events["life_lost"] or events["life_lost"])
-        terms["deathless_bonus"] = self.weights["deathless_bonus"] if deathless else 0.0
+        if getattr(self, "stage_seconds", None) is None:
+            self._reset_stage()
         self.stage_life_lost += events["life_lost"]
+        self.stage_items_picked += events["items_picked"]
+        self.stage_missed_items += events["missed_items"]
+        self.stage_seconds += events["seconds"]
+        totals = self.episode_events
+        for key, value in events.items():
+            totals[key] += value
+
+        terms = {key: weight * events.get(key, 0.0) for key, weight in self.weights.items()}
+        terms["seconds"] = self.weights["seconds"] * self.time_cost_units(before, events["seconds"])
         if events["stage_cleared"] > 0:
-            terms["stage_deathless_bonus"] = (self.weights["stage_deathless_bonus"] * events["stage_cleared"]
-                                              if self.stage_life_lost == 0 else 0.0)
-            self.stage_life_lost = 0
-        else:
-            terms["stage_deathless_bonus"] = 0.0
+            if self.stage_life_lost == 0:
+                terms["stage_deathless_bonus"] = self.weights["stage_deathless_bonus"] * events["stage_cleared"]
+                drops = self.stage_items_picked + self.stage_missed_items
+                if drops and "stage_loot_bonus" in terms:
+                    terms["stage_loot_bonus"] = self.weights["stage_loot_bonus"] * self.stage_items_picked / drops
+                if "stage_speed_bonus" in terms:
+                    terms["stage_speed_bonus"] = self.weights["stage_speed_bonus"] * max(0, 1 - self.stage_seconds / 90)
+            self._reset_stage()
+        if events["pre_final_boss"] or events["victory"]:
+            if totals["life_lost"] == 0:
+                terms["deathless_bonus"] = self.weights["deathless_bonus"]
+            if "clear_polish_bonus" in terms:
+                drops = totals["items_picked"] + totals["missed_items"]
+                pickup = totals["items_picked"] / drops if drops else 0.0
+                polish = .6 * pickup + .4 * max(0, 1 - totals["seconds"] / 1500)
+                terms["clear_polish_bonus"] = self.weights["clear_polish_bonus"] * polish / (1 + totals["life_lost"])
         for key, value in terms.items():
             self.episode_reward_terms[key] += value
-        for key, value in events.items():
-            self.episode_events[key] += value
         return terms
+
+    def _deaths(self, *, reset=False):
+        if reset or getattr(self, "episode_deaths", None) is None:
+            self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "last": None}
+        return self.episode_deaths
+
+    def _record_loss(self, before, state, decision, reason, count):
+        deaths = self._deaths()
+        stage = f"{int(before['scalars'][2])}-{int(before['scalars'][3])}"
+        cause = _likely_cause(state)
+        for group, key in (("by_stage", stage), ("by_cause", cause)):
+            deaths[group][key] = deaths[group].get(key, 0) + count
+        tags = []
+        if decision is not None and sum(g > 0 for g in decision.context.clearance) <= 1:
+            tags.append("trap")
+        if RulePolicy._can_use_item(before) and before["held_item"] in (2, 3, 4, 5, 6, 7, 9, 10):
+            tags.append(f"item:{before['held_item']}")
+        if "route around" in reason or "recovery" in reason:
+            tags.append("route")
+        if decision is not None and not decision.rl_effective:
+            tags.append("rule")
+        for tag in tags:
+            key = tag.partition(":")[0]
+            deaths["flags"][key] = deaths["flags"].get(key, 0) + count
+        x, y = state.player.box.center
+        suffix = f" [{','.join(tags)}]" if tags else ""
+        deaths["last"] = f"{stage} {cause} ({round(x)},{round(y)}){suffix}"
 
     def _step_original(self, tactic):
         before = self.raw
@@ -376,7 +455,11 @@ class OriginalGameEnv(gym.Env):
         events = packet.get("events")
         validate_events(events)
         receipt = input_receipt(packet, action, ticks)
+        before_state, before_decision = self.state, self.decision
+        rule_reason = self.progression.last_reason
         self.read(packet)
+        if events["life_lost"]:
+            self._record_loss(before, before_state, before_decision, rule_reason, int(events["life_lost"]))
         self.progress.observe(before, self.raw, events)
         return packet, receipt, self._account(before, events)
 
@@ -397,14 +480,15 @@ class OriginalGameEnv(gym.Env):
                     for name, value in terms.items():
                         credit[name] += value
                 else:
-                    # Respawn and item animations can delay survival outcomes.
+                    # Native animations can delay stage and episode settlement.
                     for name in OUTCOME_TERMS:
-                        credit[name] += terms[name]
+                        if name in terms:
+                            credit[name] += terms[name]
                     if phase != "battle" and before["scalars"][3] == starting_wave:
                         credit["stage_cleared"] += terms["stage_cleared"]
             reason = self.progression.last_reason
             if reason.startswith("shop ") and reason != self.last_shop_reason:
-                print(f"[RL shop] {reason}", flush=True)
+                print(f"[RL shop] {reason}", file=sys.stderr, flush=True)
                 self.last_shop_reason = reason
             self._check_progress(packet, receipt, reason, count)
         return packet, count
@@ -416,12 +500,12 @@ class OriginalGameEnv(gym.Env):
         if stalled or automatic_requests and now - self.last_navigation_log >= 5:
             print(f"[RL navigation] phase={phase}; level={self.raw['scalars'][2:4]}; "
                   f"automatic_requests={automatic_requests}; no_progress_requests={self.progress.idle_steps}; "
-                  f"position={receipt['after']}; action={receipt['action']}; reason={reason}", flush=True)
+                  f"position={receipt['after']}; action={receipt['action']}; reason={reason}", file=sys.stderr, flush=True)
             self.last_navigation_log = now
         if stalled:
             if (phase in ("exit", "shop") and self.raw["scalars"][17]
                     and self.progression.policy.shop.skip_stalled_purchase()):
-                print("[RL shop] No progress toward the selected upgrade; skip this offer", flush=True)
+                print("[RL shop] No progress toward the selected upgrade; skip this offer", file=sys.stderr, flush=True)
                 self.progress = NavigationProgress(self.raw)
                 self.decision = self.progression.plan(self.state)
             else:
@@ -476,6 +560,7 @@ class OriginalGameEnv(gym.Env):
             info["episode"] = {"r": float(sum(self.episode_reward_terms.values())), "l": self.steps,
                                "policy_return": self.policy_return, "reward_terms": self.episode_reward_terms.copy(),
                                "time_limit": False, "terminal_reason": reason, "levels": sorted(self.levels),
+                               "deaths": self._deaths().copy(),
                                "item_pickup_rate": self.episode_events["items_picked"] / drops if drops else None,
                                **self.episode_events}
         return self._observation(), reward, terminated, False, info

@@ -88,12 +88,19 @@ def load_config(value="real_game"):
              "stage_deathless_bonus": 1, "life_lost": -1, "game_over": -1, "damage_dealt": 1,
              "kills": 1, "items_picked": 1, "missed_items": -1, "coin_value": 1,
              "missed_coin_value": -1, "items_used": 0, "seconds": -1}
-    if type(config["rewards"]) is not dict or set(config["rewards"]) != set(signs):
+    bonuses = {"stage_loot_bonus", "stage_speed_bonus", "clear_polish_bonus"}
+    rewards = config["rewards"]
+    if type(rewards) is not dict or not signs.keys() <= rewards.keys() <= signs.keys() | bonuses:
         raise ValueError("Incomplete original event rewards")
-    for key, value in config["rewards"].items():
-        sign = signs[key]
-        if (type(value) not in (int, float) or not math.isfinite(value)
-                or not (0 < value * sign <= 100 if sign else value == 0)):
+    zero_allowed = {"items_picked", "missed_items", "coin_value", "missed_coin_value", "items_used"}
+    for key, value in rewards.items():
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Invalid event reward: {key}")
+        if key in bonuses:
+            valid = 0 <= value <= 20
+        else:
+            valid = 0 < value * signs[key] <= 100 or value == 0 and key in zero_allowed
+        if not valid:
             raise ValueError(f"Invalid event reward: {key}")
     output = (PROJECT / config["output"]).resolve()
     model_root = (PROJECT / "build/rl").resolve()
@@ -444,37 +451,45 @@ def probe_engines(config):
 
 
 def make_vector(config, engines, guard):
-    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
-    from prairieking_training.env import OriginalGameEnv
-
     single = config["n_envs"] == 1
-    factories = [partial(OriginalGameEnv, config["environment"], config["rewards"], index,
+    if single:
+        from stable_baselines3.common.vec_env import DummyVecEnv
+        from prairieking_training.env import OriginalGameEnv as env_class
+    else:
+        prepend_worker_pythonpath()
+        from prairieking_training.workers import RecoverableSubprocVecEnv, TrainingWorkerEnv as env_class
+    factories = [partial(env_class, config["environment"], config["rewards"], index,
                          check_resources=guard.check if single else None, gamma=config["gamma"],
                          expected_engine=engine)
                  for index, engine in enumerate(engines)]
     if single:
         return DummyVecEnv(factories)
-    prepend_worker_pythonpath()
-    return SubprocVecEnv(factories, start_method="spawn")
+    return RecoverableSubprocVecEnv(factories, start_method="spawn")
+
+
+def training_start(output, requested, init_path):
+    """Return either a full resume or an actor-only transfer, never both."""
+    if init_path is not None:
+        if requested != "auto":
+            raise ValueError("--init-from cannot be combined with --resume other than auto")
+        if init_path.suffix.lower() != ".zip":
+            raise ValueError("--init-from expects a checkpoint ZIP")
+        if any(resolve_checkpoint(output, name) is not None for name in ("latest", "best_model")):
+            raise ValueError("--init-from requires an output directory without an existing checkpoint")
+        return None, (PROJECT / init_path).resolve()
+
+    if requested == "auto" and output.name == "curriculum_stage1_clear_v2":
+        # Continue this reward version only. Cross-stage transfers require --init-from.
+        return resolve_checkpoint(output, "latest") or resolve_selected_model(output), None
+    return resolve_resume(output, requested), None
 
 
 def run_training(args, config, output, parser):
     target = config["total_timesteps"] if args.timesteps is None else args.timesteps
     if not MIN_TIMESTEPS <= target <= MAX_TIMESTEPS:
         parser.error(f"--timesteps must be between {MIN_TIMESTEPS} and {MAX_TIMESTEPS}")
-    init_path = args.init_from
     try:
-        if init_path is not None:
-            if args.resume != "auto":
-                raise ValueError("--init-from cannot be combined with --resume other than auto")
-            if init_path.suffix.lower() != ".zip":
-                raise ValueError("--init-from expects a checkpoint ZIP")
-            if any(resolve_checkpoint(output, name) is not None for name in ("latest", "best_model")):
-                raise ValueError("--init-from requires an output directory without an existing checkpoint")
-            init_path = (PROJECT / init_path).resolve()
-            resume = None
-        else:
-            resume = resolve_resume(output, args.resume)
+        resume, init_path = training_start(output, args.resume, args.init_from)
     except (ValueError, KeyError) as error:
         parser.error(str(error))
 
@@ -651,15 +666,20 @@ def run_training(args, config, output, parser):
                 model.learn(stop_steps - model.num_timesteps, callback=callback,
                             reset_num_timesteps=False, progress_bar=False)
             except NavigationStalled as error:
-                if config["n_envs"] != 1 or callback.updating or callback.retries >= MAX_NAVIGATION_RETRIES:
+                if callback.updating:
                     raise
+                if callback.retries >= MAX_NAVIGATION_RETRIES:
+                    status = "navigation_stall"
+                    print(f"[RL stopped] Navigation stalled after {callback.retries} retries; {error}", flush=True)
+                    break
                 callback.retries += 1
                 callback.discard_rollout()
                 callback.save()
                 print(f"[RL recover] {error}; retry={callback.retries}/{MAX_NAVIGATION_RETRIES}", flush=True)
             else:
                 callback.commit_update()
-        status = "finished"
+        else:
+            status = "finished"
     except KeyboardInterrupt:
         status = "stopped"
         print("[RL stopped] User requested stop", flush=True)
@@ -683,7 +703,7 @@ def run_training(args, config, output, parser):
         finally:
             if raw_vector is not None:
                 try:
-                    if config["n_envs"] > 1 and (raw_vector.waiting or status != "finished"):
+                    if config["n_envs"] > 1 and (raw_vector.waiting or status not in ("finished", "navigation_stall")):
                         # A broken step can leave replies partly drained. Stop only our Python workers.
                         for process in raw_vector.processes:
                             if process.is_alive():

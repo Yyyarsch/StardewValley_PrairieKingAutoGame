@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import math
 
-from .state import Direction
+from .state import Direction, RuleParams
 
 
 def overlap_time(x, y, vx, vy, box, size=0, limit=2.0):
@@ -49,7 +49,8 @@ def alignment_error(state, shot, shift, age):
     return best
 
 
-def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None):
+def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None, *,
+              close_threat_weight=RuleParams.close_threat_weight, closing_speed_weight=RuleParams.closing_speed_weight):
     profile = state.combat
     if profile is None or not state.enemies:
         return ()
@@ -77,6 +78,12 @@ def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None):
             ray_cache[ray] = x, y, vx, vy, wall
     result = []
     for target in targets:
+        dx, dy = target.box.center[0] - px, target.box.center[1] - py
+        dist = math.hypot(dx, dy)
+        closing = max(0.0, -(dx * target.vx + dy * target.vy) / max(1.0, dist))
+        urgency = min(65.0, max(0.0, 280.0 - dist) * close_threat_weight
+                      + min(closing, 240.0) * closing_speed_weight)
+        hits_needed = math.ceil(max(1, target.health or 1) / profile.damage)
         tx, ty = target.box.x + target.vx * lead, target.box.y + target.vy * lead
         # Keep a constant-velocity prediction bounded to the current field.
         tx = max(-target.box.width, min(tx, state.width))
@@ -110,8 +117,7 @@ def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None):
                         not best[0], best[2] if best[0] else best[1]):
                     best = candidate
             hit, miss, travel = best
-            hits_needed = math.ceil(max(1, target.health or 1) / profile.damage)
-            utility = (100 if hit else 0) - min(miss, 200) * .15 - travel * 12 - min(hits_needed, 20)
+            utility = (100 if hit else 0) - min(miss, 200) * .15 - travel * 12 - min(hits_needed, 20) + urgency
             options.append(Shot(target, direction, hit, miss, travel, utility))
-        result.append(max(options, key=lambda shot: shot.utility))
+        result.append(max(options, key=lambda shot: (shot.hit, shot.utility)))
     return tuple(result)

@@ -5,6 +5,45 @@ from enum import Enum, IntEnum
 import math
 
 
+RULE_PARAM_BOUNDS = {
+    "close_threat_weight": (.04, .40),
+    "closing_speed_weight": (0., .12),
+    "crowd_radius": (150., 320.),
+    "crowd_weight": (.10, .50),
+    "swarm_edge_weight": (.05, .50),
+    "swarm_center_weight": (0., .35),
+    "balanced_near_loot": (0., .70),
+    "bullet_gap_weight": (.20, 1.),
+}
+
+
+@dataclass(frozen=True)
+class RuleParams:
+    close_threat_weight: float = .16
+    closing_speed_weight: float = .03
+    crowd_radius: float = 230.
+    crowd_weight: float = .24
+    swarm_edge_weight: float = .22
+    swarm_center_weight: float = .12
+    balanced_near_loot: float = .35
+    bullet_gap_weight: float = .45
+
+    def __post_init__(self):
+        for key, (low, high) in RULE_PARAM_BOUNDS.items():
+            value = getattr(self, key)
+            if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+                raise ValueError(f"Invalid rule parameter: {key}")
+
+    def to_dict(self):
+        return {key: getattr(self, key) for key in RULE_PARAM_BOUNDS}
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict) or data.keys() != RULE_PARAM_BOUNDS.keys():
+            raise ValueError("Expected exactly eight rule parameters")
+        return cls(**data)
+
+
 class Direction(Enum):
     STOP = (0, 0)
     UP = (0, -1)

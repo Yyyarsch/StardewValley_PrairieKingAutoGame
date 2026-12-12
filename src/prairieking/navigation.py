@@ -9,6 +9,7 @@ from .ballistics import solutions
 
 SHOP_CONTACT = "step into the selected item to buy"
 SHOP_CONTACT_BLOCKED = "shop item contact is blocked"
+BULLET_WARNING = .40
 
 
 class ShopDecision:
@@ -135,8 +136,42 @@ class ShopDecision:
                               f"coins={coins}, target=({x:g}, {y:g}); {route.reason}"), ""
 
 
+def closest_distance(rx, ry, vx, vy, duration):
+    """Minimum distance along a constant relative-velocity segment."""
+    speed2 = vx * vx + vy * vy
+    t = max(0.0, min(duration, -(rx * vx + ry * vy) / speed2)) if speed2 else 0.0
+    return math.hypot(rx + vx * t, ry + vy * t)
+
+
+def has_firing_clearance(state, x, y, horizon):
+    """Require one free radius for passing bullets and two for enemies."""
+    radius = state.player.box.radius
+    for bullet in state.bullets:
+        bx, by = bullet.box.center
+        if closest_distance(bx - x, by - y, bullet.vx, bullet.vy, BULLET_WARNING) <= 2 * radius + bullet.box.radius:
+            return False
+    return all(math.hypot(x - e.box.center[0] - e.vx * t, y - e.box.center[1] - e.vy * t)
+               > 3 * radius + e.box.radius for e in state.enemies for t in (0, horizon / 2, horizon))
+
+
+def can_hit_from(state, target, goal, age):
+    """Check a firing position with the same target lead and cover as live aim."""
+    x, y = state.player.box.center
+    profile = state if state.enemies == (target,) else replace(state, enemies=(target,))
+    shots = solutions(profile, age, shift=(goal[0] - x, goal[1] - y))
+    return bool(shots and shots[0].hit)
+
+
+def boss_position_cost(state, x, y, boss_center):
+    """Penalize both walls in a corner, and closing inside the boss buffer."""
+    tile = state.tile_size
+    return (max(0, 1.5 * tile - min(x, state.width - x))
+            + max(0, 1.5 * tile - min(y, state.height - y))
+            + max(0, 3.5 * tile - math.dist((x, y), boss_center)))
+
+
 def firing_destination(state, target, age=0.0, *, excluded=()):
-    """Nearest reachable tile with a real clear shot; bounded to the native grid."""
+    """Prefer open boss lanes, keeping the nearest legal shot as a fallback."""
     if state.player is None or state.combat is None or state.tile_size <= 0:
         return None
     tile = state.tile_size
@@ -153,27 +188,27 @@ def firing_destination(state, target, age=0.0, *, excluded=()):
         if any(o.x - margin <= px <= o.x + o.width + margin
                and o.y - margin <= py <= o.y + o.height + margin for o in state.obstacles):
             return False
-        return all(math.hypot(px - t.box.center[0] - t.vx * dt,
-                              py - t.box.center[1] - t.vy * dt)
-                   > state.player.box.radius * 3 + t.box.radius
-                   for t in state.enemies + state.bullets for dt in (0, .125, .25))
+        return has_firing_clearance(state, px, py, .25)
 
     start = (min(columns - 1, max(0, int(x // tile))), min(rows - 1, max(0, int(y // tile))))
     queue, visited = deque([start]), {start}
     profile = replace(state, enemies=(target,))
+    fallback = None
     while queue:
         cx, cy = queue.popleft()
         px, py = (cx + .5) * tile, (cy + .5) * tile
-        if (px, py) not in skipped and clear(px, py):
-            shots = solutions(profile, age, shift=(px - x, py - y))
-            if shots and shots[0].hit:
+        preferred = target.native_kind >= 0 or not boss_position_cost(state, px, py, target.box.center)
+        if ((preferred or fallback is None) and (px, py) not in skipped and clear(px, py)
+                and can_hit_from(profile, target, (px, py), age)):
+            if preferred:
                 return px, py
+            fallback = px, py
         for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
             if (0 <= nx < columns and 0 <= ny < rows and (nx, ny) not in visited
                     and clear((nx + .5) * tile, (ny + .5) * tile)):
                 visited.add((nx, ny))
                 queue.append((nx, ny))
-    return None
+    return fallback
 
 
 def exit_action(state, *, contact_step=None, contact_direction=Direction.STOP, clearance=1, arrival_radius=None):

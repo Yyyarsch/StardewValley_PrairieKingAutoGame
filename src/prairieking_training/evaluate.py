@@ -1,6 +1,10 @@
 """Evaluation against the original game adapter, never a synthetic environment."""
 
 import argparse
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from threading import Event, Lock
+from contextlib import redirect_stdout
 import json
 from pathlib import Path
 import sys
@@ -9,65 +13,139 @@ import sys
 EVALUATION_SEED = 2000000
 DEFAULT_EPISODES = 10
 CURRICULUM_REFERENCES = {
-    "curriculum_stage2_deathless": ("curriculum_stage1_clear", ("pre_final_boss_rate",)),
+    "curriculum_stage2_deathless": ("curriculum_stage1_clear_v2", ("pre_final_boss_rate",)),
     "curriculum_stage3_polish": ("curriculum_stage2_deathless",
                                  ("pre_final_boss_rate", "deathless_pre_final_boss_rate")),
 }
 
 
-def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *, normalizer=None):
+def _seeds(episodes, seed, seeds):
+    if seeds is None:
+        if type(episodes) is not int or not 1 <= episodes <= 100 or type(seed) is not int:
+            raise ValueError("Invalid original evaluation episode count or seed")
+        seeds = list(range(seed, seed + episodes))
+    if (not isinstance(seeds, list) or not 1 <= len(seeds) <= 100
+            or any(type(n) is not int or n < 0 for n in seeds) or len(set(seeds)) != len(seeds)):
+        raise ValueError("Expected 1..100 distinct nonnegative integer seeds")
+    return seeds
+
+
+def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *,
+             normalizer=None, seeds=None, parallel=False, rule_params=None):
+    seed_list = _seeds(episodes, seed, seeds)
+    reports = evaluate_reports(model, config, seed_list, guard=guard, normalizer=normalizer,
+                               parallel=parallel, rule_params=rule_params)
+    return _aggregate_reports(reports, seed_list)
+
+
+def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, parallel=False, rule_params=None):
+    """One connection per worker. Completion order never changes the seed/report pairing."""
     from prairieking_training.env import EVENT_KEYS, NavigationStalled, OriginalGameEnv
-    from prairieking_training.train import episode_progress
-    if type(episodes) is not int or not 1 <= episodes <= 100:
-        raise ValueError("Invalid original evaluation episode count")
+
+    seed_list = _seeds(None, None, seeds)
     if model is not None and (normalizer is None or normalizer.training or normalizer.norm_reward):
         raise ValueError("PPO evaluation requires frozen checkpoint normalization and raw rewards")
-    env = OriginalGameEnv(config["environment"], config["rewards"],
-                          check_resources=None if guard is None else guard.check, gamma=config["gamma"],
-                          baseline=model is None)
-    reports = []
-    stalled_seeds = []
-    try:
-        if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
-            raise ValueError("Evaluation must use the original game version recorded in the checkpoints")
-        for index in range(episodes):
-            print(f"[RL evaluate] episode={index + 1}/{episodes}; seed={seed + index}", file=sys.stderr, flush=True)
+    ports = config["environment"]["ports"]
+    if not 1 <= len(ports) <= 4 or len(set(ports)) != len(ports):
+        raise ValueError("Expected distinct original game ports")
+    workers = min(len(ports), len(seed_list)) if parallel else 1
+    reports = [None] * len(seed_list)
+    lock, stopped = Lock(), Event()
+
+    def check():
+        if stopped.is_set():
+            raise InterruptedError("Evaluation cancelled")
+        if guard is not None:
+            with lock:
+                guard.check()
+
+    def run(worker):
+        env = OriginalGameEnv(config["environment"], config["rewards"], index=worker, rule_params=rule_params,
+                              check_resources=check, gamma=config["gamma"],
+                              baseline=model is None)
+        try:
+            if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
+                raise ValueError("Evaluation must use the original game version recorded in the checkpoints")
+            for index in range(worker, len(seed_list), workers):
+                check()
+                current = seed_list[index]
+                print(f"[RL evaluate] episode={index + 1}/{len(seed_list)}; seed={current}", file=sys.stderr, flush=True)
+                try:
+                    observation, _ = env.reset(seed=current)
+                    while True:
+                        tactic = None
+                        if model is not None:
+                            with lock:
+                                tactic = int(model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
+                        observation, _, terminated, truncated, info = env.step(tactic)
+                        if truncated:
+                            raise RuntimeError("Cannot compare an incomplete original game")
+                        if terminated:
+                            episode = info["episode"]
+                            if episode["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or episode["victory"]:
+                                raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
+                            if episode["terminal_reason"] == "game_over":
+                                last = (episode.get("deaths") or {}).get("last") or "unknown"
+                                print(f"[RL evaluate] seed={current} failed: {last}", file=sys.stderr, flush=True)
+                            reports[index] = episode
+                            break
+                except NavigationStalled as error:
+                    detail = str(error)
+                    events = getattr(env, "episode_events", {})
+                    reward_terms = getattr(env, "episode_reward_terms", {})
+                    levels = getattr(env, "levels", ())
+                    episode = {key: events.get(key, 0) for key in EVENT_KEYS}
+                    deaths = getattr(env, "episode_deaths", None)
+                    if isinstance(deaths, dict):
+                        episode["deaths"] = deaths.copy()
+                    episode.update(victory=0, pre_final_boss=0, stalled=1, stall_detail=detail,
+                                   terminal_reason="navigation_stalled", time_limit=0,
+                                   r=sum(reward_terms.values()), levels=sorted(levels))
+                    reports[index] = episode
+                    print(f"[RL evaluate] seed={current} stalled: {detail}", file=sys.stderr, flush=True)
+        finally:
+            env.close()
+
+    if workers == 1:
+        run(0)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
-                observation, _ = env.reset(seed=seed + index)
-                while True:
-                    if guard is not None:
-                        guard.check()
-                    tactic = None if model is None else int(
-                        model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
-                    observation, _, terminated, truncated, info = env.step(tactic)
-                    if truncated:
-                        raise RuntimeError("Cannot compare an incomplete original game")
-                    if terminated:
-                        episode = info["episode"]
-                        if episode["terminal_reason"] not in ("game_over", "before_final_boss_defeat") or episode["victory"]:
-                            raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
-                        reports.append(episode)
-                        break
-            except NavigationStalled as error:
-                detail = str(error)
-                events = getattr(env, "episode_events", {})
-                reward_terms = getattr(env, "episode_reward_terms", {})
-                levels = getattr(env, "levels", ())
-                episode = {key: events.get(key, 0) for key in EVENT_KEYS}
-                episode.update(victory=0, pre_final_boss=0, stalled=1, stall_detail=detail,
-                               terminal_reason="navigation_stalled", time_limit=0,
-                               r=sum(reward_terms.values()), levels=sorted(levels))
-                reports.append(episode)
-                stalled_seeds.append({"seed": seed + index, "detail": detail})
-                print(f"[RL evaluate] seed={seed + index} stalled: {detail}", file=sys.stderr, flush=True)
-    finally:
-        env.close()
+                pending = [pool.submit(run, i) for i in range(workers)]
+                while pending:
+                    # Periodically return control to Python for Ctrl+C on Windows.
+                    done, pending = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+            finally:
+                stopped.set()
+    return reports
+
+
+def _aggregate_reports(reports, seed_list):
+    from prairieking_training.train import episode_progress
+
+    episodes = len(seed_list)
+    if not episodes or len(reports) != episodes:
+        raise ValueError("Expected one report per seed")
+    stalled_seeds = [{"seed": seed, "detail": r["stall_detail"]}
+                     for seed, r in zip(seed_list, reports) if r.get("stalled")]
+    totals = {key: Counter() for key in ("by_stage", "by_cause", "flags")}
+    failed_seeds = {}
+    for index, report in enumerate(reports):
+        deaths = report.get("deaths") or {}
+        for key, counts in totals.items():
+            counts.update(deaths.get(key, {}))
+        if not report["pre_final_boss"] and not report.get("stalled") and deaths.get("last"):
+            failed_seeds[str(seed_list[index])] = deaths["last"]
+    breakdown = {key: dict(counts.most_common()) for key, counts in totals.items()}
     wins = [r for r in reports if r["victory"] > 0]
     goals = [r for r in reports if r["pre_final_boss"] > 0]
     kills = sum(r["kills"] for r in reports)
     picked = sum(r["items_picked"] for r in reports)
     drops = picked + sum(r["missed_items"] for r in reports)
-    return {"origin": "stardew-original", "episodes": episodes, "seed_start": seed,
+    return {"origin": "stardew-original", "episodes": episodes, "seed_start": seed_list[0], "seeds": seed_list,
+        "deaths": {**breakdown, "failed_seeds": failed_seeds},
         "goal": "stop before final boss lethal hit; not a recorded game victory",
         "pre_final_boss_rate": len(goals) / episodes,
         "mean_stages_reached": sum(episode_progress(r)["reached_stages"] if r["levels"] else 0
@@ -75,7 +153,7 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
         "stall_rate": len(stalled_seeds) / episodes, "stalled_seeds": stalled_seeds,
         "deathless_pre_final_boss_rate": sum(r["life_lost"] == 0 for r in goals) / episodes,
         "mean_goal_seconds": sum(r["seconds"] for r in goals) / len(goals) if goals else None,
-        "goal_seconds_by_seed": {seed + i: r["seconds"] for i, r in enumerate(reports) if r["pre_final_boss"] > 0},
+        "goal_seconds_by_seed": {seed_list[i]: r["seconds"] for i, r in enumerate(reports) if r["pre_final_boss"] > 0},
         "win_rate": len(wins) / episodes,
         "deathless_win_rate": sum(r["life_lost"] == 0 for r in wins) / episodes,
         "mean_lives_lost": sum(r["life_lost"] for r in reports) / episodes,
@@ -152,17 +230,31 @@ def promotion_reason(reference, candidate, *, locked_metrics=()):
 
 
 def main(argv=None):
+    # Recovery, checkpoint publishing and export can also print diagnostics.
+    with redirect_stdout(sys.stderr):
+        result = _run_evaluation(argv)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
+def _run_evaluation(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", type=Path, nargs="+", metavar="MODEL",
                         help="Model archives in training order for same-seed comparison")
     parser.add_argument("--episodes", type=int, default=DEFAULT_EPISODES)
+    parser.add_argument("--parallel", action="store_true")
+    parser.add_argument("--seeds", help="Comma-separated unique evaluation seeds (overrides --episodes)")
     parser.add_argument("--compare-baseline", action="store_true", help="Replay the same seeds with balanced rules")
     parser.add_argument("--promote", action="store_true",
                         help="Publish only a candidate that improves on the selected model or balanced rules")
     parser.add_argument("--port", type=int, help="Override the local/SSH-forwarded original adapter port")
     args = parser.parse_args(argv)
-    if not 1 <= args.episodes <= 100:
-        parser.error("--episodes must be between 1 and 100")
+    try:
+        seeds = _seeds(args.episodes, EVALUATION_SEED,
+                       None if args.seeds is None else [int(n) for n in args.seeds.split(",")])
+    except ValueError as error:
+        parser.error(str(error))
+    options = {"seeds": seeds, "parallel": args.parallel}
     import torch
     from prairieking import SURVIVAL_SELECTION
     from prairieking_training.train import (PROJECT, load_verified_model, matching_pair, read_bundle,
@@ -208,7 +300,7 @@ def main(argv=None):
         stats = read_stats(path, document)
         normalizer = make_normalizer(None, document["config"]["gamma"], stats, training=False)
         model = load_verified_model(path, document)
-        return evaluate(model, config, args.episodes, guard=guard, normalizer=normalizer)
+        return evaluate(model, config, len(seeds), guard=guard, normalizer=normalizer, **options)
 
     results = []
     for path, document in zip(args.models, documents):
@@ -222,7 +314,7 @@ def main(argv=None):
         print("[RL evaluate] balanced rules", file=sys.stderr, flush=True)
         if len(results) == 1 and not args.promote:
             result = {"optimized": result}
-        result["baseline"] = evaluate(None, config, args.episodes, guard=guard)
+        result["baseline"] = evaluate(None, config, len(seeds), guard=guard, **options)
     if args.promote:
         stage_metrics = None
         if previous_champion is not None:
@@ -289,8 +381,7 @@ def main(argv=None):
                        normalization=read_stats(args.models[winner], document))
             result["promotion"] = {"status": "promoted", "candidate": entry["checkpoint"],
                                    "checkpoint": str(output / "best_model.zip"), "criterion": report["criterion"]}
-    print(json.dumps(result, indent=2), flush=True)
-    return 0
+    return result
 
 
 if __name__ == "__main__":

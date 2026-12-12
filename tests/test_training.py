@@ -26,6 +26,95 @@ from prairieking.real_observation import DIRECTIONS, OBSERVATION_SIZE, encode_ob
 from prairieking.state import Action, Direction, Scene, TacticalAction, TacticalContext, TacticalDecision
 
 
+class RuleTuningTests(unittest.TestCase):
+    def test_rule_params_round_trip_bounds_and_reset(self):
+        from prairieking.state import RULE_PARAM_BOUNDS, RuleParams
+
+        params = RuleParams(crowd_radius=200)
+        self.assertEqual(RuleParams.from_dict(params.to_dict()), params)
+        controller = RuleController(params=params)
+        controller.reset()
+        self.assertIs(controller.policy.params, params)
+        self.assertEqual(RuleController().policy.params, RuleParams())
+        for key, (low, high) in RULE_PARAM_BOUNDS.items():
+            for value in (low - .01, high + .01, float("nan"), float("inf"), True):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    RuleParams.from_dict({**params.to_dict(), key: value})
+        with self.assertRaises(ValueError):
+            RuleParams.from_dict({})
+
+    @staticmethod
+    def report(clear, lives=0):
+        return {**dict.fromkeys(EVENT_KEYS, 0), "pre_final_boss": int(clear), "life_lost": lives,
+                "levels": [[1, 12 if clear else 9]], "r": 1, "seconds": 55, "time_limit": False,
+                "terminal_reason": "before_final_boss_defeat" if clear else "game_over",
+                "deaths": {"by_stage": {"1-9": lives}, "last": "trap" if lives else None}}
+
+    def test_parallel_seed_reports_match_serial_including_deaths(self):
+        from prairieking_training.evaluate import evaluate
+
+        config, _ = load_config("stage1_clear")
+        config["engine"] = {}
+        sessions = {}
+
+        def connect(*args, index, **kwargs):
+            env = sessions[index] = Mock()
+            env.reset.return_value = (None, {})
+
+            def step(action):
+                seed = env.reset.call_args.kwargs["seed"]
+                return None, 0, True, False, {"episode": self.report(seed != 17, seed % 3)}
+
+            env.step.side_effect = step
+            return env
+
+        seeds = [41, 17, 9]
+        with patch("prairieking_training.env.OriginalGameEnv", side_effect=connect) as factory:
+            serial = evaluate(None, config, seeds=seeds)
+            parallel = evaluate(None, config, seeds=seeds, parallel=True)
+            self.assertEqual(factory.call_count, 3)
+            for invalid in ([], [1, 1], [True], [1.5], list(range(101))):
+                with self.assertRaises(ValueError):
+                    evaluate(None, config, seeds=invalid)
+        self.assertEqual(serial, parallel)
+        self.assertEqual(parallel["seeds"], seeds)
+        self.assertEqual(parallel["deaths"]["failed_seeds"], {"17": "trap"})
+        for index, env in sessions.items():
+            self.assertEqual([c.kwargs["seed"] for c in env.reset.call_args_list], seeds[index::2])
+            env.close.assert_called_once()
+
+    def test_tuning_reuses_screen_and_only_commits_full_winner(self):
+        from prairieking_training import tune_rules as tuning
+
+        config, _ = load_config("stage1_clear")
+        config["engine"] = {}
+        win, loss = self.report(True), self.report(False, 2)
+        batches = [[win, loss, self.report(True, 3), win], [loss, loss],
+                   [win, win], [loss, loss], [win, win], [win, win]]
+        options = dict(episodes=4, screen=2, seed=42, guard=None)
+        with TemporaryDirectory() as tmp, patch.object(tuning, "evaluate_reports", side_effect=batches) as run, \
+                patch.object(tuning, "_replace", wraps=tuning._replace) as write:
+            output = Path(tmp)
+            winner = tuning.tune(config, output, iterations=3, **options)
+            start = tuning.EVALUATION_SEED
+            first, rest = [start + 1, start + 2], [start, start + 3]
+            self.assertEqual([c.args[2] for c in run.call_args_list],
+                             [list(range(start, start + 4)), first, first, rest, first, rest])
+            best = output / "best_rule_params.json"
+            self.assertEqual(sum(c.args[0] == best for c in write.call_args_list), 2)
+            saved = json.loads(best.read_text())
+            self.assertEqual(saved["params"], winner.to_dict())
+            self.assertEqual(saved["metrics"]["pre_final_boss_rate"], 1)
+            history = (output / "history.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(line)["status"] for line in history],
+                             ["baseline", "rejected_screen", "rejected_full", "promoted"])
+            self.assertEqual(tuning.tune(config, output, iterations=0, **options), winner)
+            original = best.read_bytes()
+            with patch.object(tuning.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                tuning._replace(best, [{}])
+            self.assertEqual(best.read_bytes(), original)
+
+
 class StartupTests(unittest.TestCase):
     def test_default_uses_tactics_and_a_separate_output(self):
         config, output = load_config()
@@ -56,21 +145,43 @@ class StartupTests(unittest.TestCase):
     def test_curriculum_profiles_share_schema_and_stage_settings(self):
         base, _ = load_config()
         stages = (
-            ("stage1_clear", .0003, .00003, .005, [100, 100, 20, 12, 2, -8, -50, .008, .01, .45, -.15, .18, -.02, 0, -.03]),
-            ("stage2_deathless", .00015, .00002, .005, [80, 80, 60, 10, 10, -16, -40, .006, .01, .35, -.15, .10, -.01, 0, -.03]),
-            ("stage3_polish", .00005, .00001, .003, [80, 80, 60, 10, 10, -16, -40, .006, .01, .60, -.25, .12, -.02, 0, -.06]),
+            ("stage1_clear", .0003, .00003, .005, [100, 100, 60, 12, 6, -10, -50, .008, .01, -.015, .5, .3, 3]),
+            ("stage2_deathless", .00015, .00002, .005, [80, 80, 60, 10, 10, -16, -40, .006, .01, -.015, .5, .3, 3]),
+            ("stage3_polish", .00005, .00001, .003, [80, 80, 60, 10, 10, -16, -40, .006, .01, -.03, 1, .6, 6]),
         )
         reward_keys = ("victory", "pre_final_boss", "deathless_bonus", "stage_cleared", "stage_deathless_bonus",
-                       "life_lost", "game_over", "damage_dealt", "kills", "items_picked", "missed_items",
-                       "coin_value", "missed_coin_value", "items_used", "seconds")
+                       "life_lost", "game_over", "damage_dealt", "kills", "seconds",
+                       "stage_loot_bonus", "stage_speed_bonus", "clear_polish_bonus")
+        zero = dict.fromkeys(("items_picked", "missed_items", "coin_value", "missed_coin_value", "items_used"), 0)
         for name, lr, end, entropy, rewards in stages:
             with self.subTest(profile=name):
                 config, output = load_config(name)
-                self.assertEqual(output.name, "curriculum_" + name)
-                self.assertEqual(config, {**base, "output": "build/rl/curriculum_" + name, "n_envs": 2,
+                directory = "curriculum_stage1_clear_v2" if name == "stage1_clear" else "curriculum_" + name
+                self.assertEqual(output.name, directory)
+                self.assertEqual(config, {**base, "output": "build/rl/" + directory, "n_envs": 2,
                                           "environment": {**base["environment"], "ports": [17400, 17401]},
                                           "learning_rate": lr, "learning_rate_end": end, "ent_coef": entropy,
-                                          "rewards": dict(zip(reward_keys, rewards))})
+                                          "rewards": zero | dict(zip(reward_keys, rewards))})
+
+    def test_stage_one_auto_stays_in_v2_and_stage_two_references_it(self):
+        from prairieking_training import train
+        from prairieking_training.evaluate import CURRICULUM_REFERENCES
+
+        _, output = load_config("stage1_clear")
+        self.assertEqual(CURRICULUM_REFERENCES["curriculum_stage2_deathless"][0], output.name)
+        with patch.object(train, "resolve_checkpoint", return_value=None) as latest, patch.object(
+                train, "resolve_selected_model", return_value=None) as champion:
+            self.assertEqual(train.training_start(output, "auto", None), (None, None))
+            latest.assert_called_once_with(output, "latest")
+            champion.assert_called_once_with(output)
+            champion.reset_mock()
+            latest.return_value = output / "latest.zip"
+            self.assertEqual(train.training_start(output, "auto", None), (latest.return_value, None))
+            champion.assert_not_called()
+            latest.return_value = None
+            champion.return_value = output / "best_model.zip"
+            self.assertEqual(train.training_start(output, "auto", None), (champion.return_value, None))
+            champion.assert_called_once_with(output)
 
     def test_transfer_refuses_explicit_resume_or_existing_target_checkpoint(self):
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
@@ -110,7 +221,8 @@ class StartupTests(unittest.TestCase):
         config, _ = load_config()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            for key, value in (("damage_dealt", -.03), ("life_lost", float("inf")), ("items_used", .1)):
+            for key, value in (("damage_dealt", -.03), ("life_lost", float("inf")), ("items_used", .1),
+                               ("stage_loot_bonus", -.1), ("stage_speed_bonus", 21), ("clear_polish_bonus", float("nan"))):
                 with self.subTest(key=key):
                     path.write_text(json.dumps({**config, "rewards": {**config["rewards"], key: value}}), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, key):
@@ -183,6 +295,12 @@ class TrainingFlowTests(unittest.TestCase):
     def test_single_worker_discards_stalled_rollout_without_advancing_the_budget(self):
         self.run_fixture("stall")
 
+    def test_multiple_workers_discard_stalled_rollout_and_resume(self):
+        self.run_fixture("multi_stall")
+
+    def test_persistent_worker_stall_preserves_checkpoint_and_exits_without_traceback(self):
+        self.run_fixture("multi_stall_exhausted")
+
     def test_resume_restores_optimizer_entry_point_and_normalization(self):
         self.run_fixture("resume")
 
@@ -197,7 +315,8 @@ class TrainingFlowTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory, ExitStack() as stack:
             output = Path(directory)
-            config, _ = load_config("stage2_deathless" if mode == "transfer" else "real_game")
+            dual = mode in ("transfer", "multi_stall", "multi_stall_exhausted")
+            config, _ = load_config("stage2_deathless" if dual else "real_game")
             config["save_freq"] = 10000
             rollout_size = config["n_steps"] * config["n_envs"]
             engine = {"instance": "original-fixture", "pid": 1, "game_sha256": "a" * 64, "game_version": "fixture"}
@@ -208,7 +327,7 @@ class TrainingFlowTests(unittest.TestCase):
             initial = 8192 if mode == "resume" else 0
             model = Mock(num_timesteps=initial, _n_updates=4 if initial else 0)
             model.policy.action_net.bias = [0.0] * 8
-            vector = Mock()
+            vector = Mock(waiting=False)
             ppo = Mock(return_value=model)
             ppo.load.return_value = model
             init_path = (output / "source.zip").resolve()
@@ -238,7 +357,8 @@ class TrainingFlowTests(unittest.TestCase):
                 for _ in range(total // rollout_size):
                     attempts += 1
                     callback._on_rollout_start()
-                    if attempts == 2 and mode == "stall":
+                    if ((attempts == 2 and mode in ("stall", "multi_stall"))
+                            or (attempts >= 2 and mode == "multi_stall_exhausted")):
                         model.num_timesteps += 25
                         raise NavigationStalled("fixture navigation stall")
                     model.num_timesteps += rollout_size
@@ -285,7 +405,9 @@ class TrainingFlowTests(unittest.TestCase):
             arguments = ["--timesteps", "11500"]
             if mode == "transfer":
                 arguments += ["--init-from", str(init_path)]
-            self.assertEqual(main(arguments), 0)
+            exhausted = mode == "multi_stall_exhausted"
+            errors = stack.enter_context(redirect_stderr(StringIO()))
+            self.assertEqual(main(arguments), 2 if exhausted else 0)
             self.assertIn("'train/entropy_loss': -1.234568", console.getvalue())
             self.assertIn("'train/explained_variance': 0.123457", console.getvalue())
             self.assertIn("'train/approx_kl': 0.012346", console.getvalue())
@@ -328,21 +450,29 @@ class TrainingFlowTests(unittest.TestCase):
             if mode == "interrupt":
                 self.assertEqual(saved_steps, [2048])
                 archive.assert_not_called()
+            elif exhausted:
+                self.assertEqual(model.num_timesteps, 4096)
+                self.assertEqual(saved_steps, [4096])
+                self.assertEqual(archive.call_args.args[1].name, "step_004096.zip")
+                self.assertEqual(console.getvalue().count("[RL recover]"), train.MAX_NAVIGATION_RETRIES)
+                self.assertIn("[RL stopped] Navigation stalled", console.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
             else:
                 self.assertEqual(model.num_timesteps, 12288)
                 self.assertEqual(archive.call_args.args[1].name, "step_012288.zip")
-                if mode == "transfer":
+                if dual:
                     self.assertEqual(saved_steps, [4096, 12288])
                 else:
                     self.assertEqual(saved_steps, [10240, 12288] if initial else [2048, 10240, 12288])
                 entries = [json.loads(line) for line in (output / "episodes.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(entries), (12288 - initial) // rollout_size)
                 self.assertEqual(entries[-1]["progress"]["reached_stages"], 2)
-                self.assertEqual(restore.call_count, 2 if mode == "stall" else 1)
+                self.assertEqual(restore.call_count, 2 if mode in ("stall", "multi_stall") else 1)
             vector.close.assert_called_once()
 
     def test_distinct_ports_use_subprocesses_only_for_multiple_workers(self):
         from prairieking_training.train import PROJECT, make_vector, probe_engines
+        from prairieking_training.workers import TrainingWorkerEnv
         config, _ = load_config()
         connection = Mock()
         connection.hello = {"instance": "a", "pid": 123, "game_version": "fixture", "game_sha256": "a" * 64}
@@ -365,17 +495,52 @@ class TrainingFlowTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"PYTHONPATH": original_path}), patch(
                 "stable_baselines3.common.vec_env.DummyVecEnv") as dummy, patch(
-                "stable_baselines3.common.vec_env.SubprocVecEnv", side_effect=spawn) as subprocess:
+                "prairieking_training.workers.RecoverableSubprocVecEnv", side_effect=spawn) as subprocess:
             make_vector(config, engines, Mock())
             factories = subprocess.call_args.args[0]
             self.assertEqual(subprocess.call_args.kwargs["start_method"], "spawn")
+            self.assertTrue(all(factory.func is TrainingWorkerEnv for factory in factories))
             self.assertEqual([f.args[2] for f in factories], [0, 1])
             self.assertEqual([f.keywords["expected_engine"] for f in factories], engines)
             self.assertTrue(all(f.keywords["check_resources"] is None for f in factories))
             config["n_envs"] = 1
-            make_vector(config, engines[:1], Mock())
+            with patch.dict(sys.modules, {"prairieking_training.workers": None}):
+                make_vector(config, engines[:1], Mock())
             dummy.assert_called_once()
             self.assertEqual(os.environ["PYTHONPATH"], expected_path)
+
+    def test_subprocess_reports_navigation_stalls_to_parent_before_learning(self):
+        import numpy as np
+        from stable_baselines3.common.vec_env import SubprocVecEnv
+        from prairieking_training.env import OriginalGameEnv
+        from prairieking_training.workers import RecoverableSubprocVecEnv, STALL_INFO, TrainingWorkerEnv
+
+        worker = object.__new__(TrainingWorkerEnv)
+        worker.observation_space = SimpleNamespace(shape=(OBSERVATION_SIZE,), dtype=np.float32)
+        vector = object.__new__(RecoverableSubprocVecEnv)
+        with patch.object(OriginalGameEnv, "step", side_effect=NavigationStalled("blocked passage")):
+            observation, reward, terminated, truncated, signal = worker.step(0)
+        self.assertEqual(observation.shape, (OBSERVATION_SIZE,))
+        self.assertEqual((reward, terminated, truncated), (0.0, False, False))
+        self.assertEqual(signal, {STALL_INFO: "blocked passage"})
+        with patch.object(OriginalGameEnv, "reset", side_effect=NavigationStalled("blocked spawn")):
+            _, reset_signal = worker.reset(seed=123)
+
+        for operation, step_infos, reset_infos in (("step", ({}, signal), ({}, {})),
+                                                   ("automatic reset", ({}, {}), ({}, reset_signal))):
+            with self.subTest(operation=operation):
+                vector.reset_infos = reset_infos
+                reply = (None, None, None, step_infos)
+                with patch.object(SubprocVecEnv, "step_wait", return_value=reply):
+                    with self.assertRaisesRegex(NavigationStalled, f"worker=1, {operation}"):
+                        vector.step_wait()
+        vector.reset_infos = (reset_signal, {})
+        with patch.object(SubprocVecEnv, "reset", return_value=None):
+            with self.assertRaisesRegex(NavigationStalled, "worker=0, reset: blocked spawn"):
+                vector.reset()
+        with patch.object(OriginalGameEnv, "step", side_effect=ConnectionError("connection lost")):
+            with self.assertRaisesRegex(ConnectionError, "connection lost"):
+                worker.step(0)
 
 
 def norm_fixture(gamma, mean=0.0):
@@ -471,6 +636,36 @@ class CheckpointRecoveryTests(unittest.TestCase):
             np.testing.assert_array_equal(value, stats[key])
 
 
+
+    def test_evaluation_aggregates_deaths_and_only_logs_failed_seeds_to_stderr(self):
+        from prairieking_training import evaluate as evaluation
+
+        config, _ = load_config()
+        config["engine"] = {}
+        last = "2-8 bullet (412,520) [route,item:9]"
+        deaths = {"by_stage": {"2-8": 1}, "by_cause": {"bullet": 1},
+                  "flags": {"route": 1, "item": 1}, "last": last}
+        loss = {**dict.fromkeys(EVENT_KEYS, 0), "levels": [(2, 8)], "r": -10, "time_limit": False,
+                "terminal_reason": "game_over", "life_lost": 1, "game_over": 1, "deaths": deaths}
+        goal = {**loss, "game_over": 0, "pre_final_boss": 1, "terminal_reason": "before_final_boss_defeat"}
+        env = Mock(episode_events={"life_lost": 1}, episode_reward_terms={}, levels={(2, 8)},
+                   episode_deaths={"by_stage": {"0-4": 1}, "by_cause": {"enemy_-1": 1},
+                                   "flags": {}, "last": "0-4 enemy_-1 (100,200)"})
+        env.reset.return_value = (None, {})
+        env.step.side_effect = [(None, 0, True, False, {"episode": loss}), NavigationStalled("blocked"),
+                                (None, 0, True, False, {"episode": goal})]
+        stdout, stderr = StringIO(), StringIO()
+        with patch("prairieking_training.env.OriginalGameEnv", return_value=env), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            result = evaluation.evaluate(None, config, episodes=3, seed=71)
+            self.assertEqual(stdout.getvalue(), "")
+            with patch.object(evaluation, "_run_evaluation", return_value=result):
+                self.assertEqual(evaluation.main([]), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["deaths"], {
+            "by_stage": {"2-8": 2, "0-4": 1}, "by_cause": {"bullet": 2, "enemy_-1": 1},
+            "flags": {"route": 2, "item": 2}, "failed_seeds": {"71": last}})
+        self.assertEqual([s for s in stderr.getvalue().splitlines() if " failed: " in s],
+                         [f"[RL evaluate] seed=71 failed: {last}"])
 
     def test_evaluation_counts_stalled_seed_and_continues(self):
         from prairieking_training.evaluate import compare_reports, evaluate
@@ -1282,9 +1477,9 @@ class OriginalRewardObservationTests(unittest.TestCase):
 class OriginalTransitionTests(unittest.TestCase):
     """Static RPC reply fixtures, with no server, game loop or simulated world."""
 
-    def environment(self, replies, battle_action=(0, 0, 0)):
+    def environment(self, replies, battle_action=(0, 0, 0), *, profile="real_game"):
         from prairieking_training.env import OriginalGameEnv
-        config, _ = load_config()
+        config, _ = load_config(profile)
         env = object.__new__(OriginalGameEnv)
         env.settings, env.weights = config["environment"], config["rewards"]
         env.gamma = config["gamma"]
@@ -1354,6 +1549,61 @@ class OriginalTransitionTests(unittest.TestCase):
             "sequence": sequence, "terminated": reason is not None, "terminal_reason": reason, "state": raw, "events": events,
             "input": {"action": action, "input_ticks": 3, "move_ticks": 0, "aim_ticks": 0,
                       "moved_ticks": 0, "shots_observed": 0, "before": [384, 384], "after": [384, 384]}}
+
+    def test_death_telemetry_uses_pre_step_state_and_resets_without_init(self):
+        second = self.reply(1, "battle", [0, 0, 0], life_lost=1)
+        second["state"]["scalars"][2:4] = [2, 8]
+        second["state"]["enemies"][0].update(x=420, y=384, kind=-1)
+        env = self.environment([second, self.reply(2, "respawn", [0, 0, 0], life_lost=1),
+                                self.reply(3, "game_over", [0, 0, 0], game_over=1),
+                                self.reply(4, "battle", [0, 0, 0])])
+        env.raw["scalars"][2:4] = [0, 4]
+        env.raw["enemy_bullets"] = [{"id": 3, "x": 450, "y": 380, "dx": -10, "dy": 0}]
+        env.raw["held_item"] = 9
+        env.state = env.progression.state(env.raw)
+        env.decision = TacticalDecision((Action(reason="route around blockers"),),
+                                        TacticalContext(clearance=(1,) + (-1,) * 7))
+        self.assertFalse(hasattr(env, "episode_deaths"))
+        env.step(TacticalAction.BALANCED)
+        self.assertEqual(env.episode_deaths["last"], "0-4 bullet (384,384) [trap,item:9,route,rule]")
+        env.decision = TacticalDecision(env.decision.actions, TacticalContext(clearance=(1,) * 8))
+        _, _, done, _, info = env.step(TacticalAction.BALANCED)
+        self.assertTrue(done)
+        deaths = info["episode"]["deaths"]
+        self.assertEqual(deaths, {"by_stage": {"0-4": 1, "2-8": 1},
+                                  "by_cause": {"bullet": 1, "enemy_-1": 1},
+                                  "flags": {"trap": 1, "item": 1, "route": 1, "rule": 1},
+                                  "last": "2-8 enemy_-1 (384,384)"})
+        env.reset(seed=42)
+        self.assertEqual(env.episode_deaths, {"by_stage": {}, "by_cause": {}, "flags": {}, "last": None})
+        self.assertEqual(deaths["by_cause"], {"bullet": 1, "enemy_-1": 1})
+
+    def test_death_telemetry_counts_automatic_losses_and_unknown_causes(self):
+        forced = self.reply(1, "battle", [0, 0, 0])
+        forced["state"]["enemies"] = []
+        env = self.environment([forced, self.reply(2, "game_over", [0, 0, 0], life_lost=1, game_over=1)])
+        env.progression.plan = Mock(return_value=TacticalDecision(
+            (Action(reason="idle recovery"),), TacticalContext(clearance=(1,) * 8)))
+        _, _, _, _, info = env.step(TacticalAction.BALANCED)
+        self.assertEqual(info["navigation_steps"], 1)
+        deaths = info["episode"]["deaths"]
+        self.assertEqual(deaths["by_cause"], {"unknown": 1})
+        self.assertEqual(deaths["last"], "0-0 unknown (384,384) [route,rule]")
+
+    def test_death_cause_resolves_competing_threats_and_distance_fallback(self):
+        for enemy_x, bullet_x, speed, cause in (
+                (422, 440, -10, "bullet"),   # Imminent impact, enemy nearby.
+                (422, 414, 10, "enemy_6"),   # Receding bullet, enemy closer.
+                (480, 450, 0, "bullet"),     # Both beyond 24px, inside 80px.
+                (470, 480, 0, "enemy_6"),
+                (510, 500, 0, "unknown")):
+            with self.subTest(cause=cause, bullet_x=bullet_x):
+                env = self.environment([self.reply(1, "game_over", [0, 0, 0], life_lost=1, game_over=1)])
+                env.raw["enemies"][0].update(x=enemy_x, y=384, kind=6)
+                env.raw["enemy_bullets"] = [{"id": 2, "x": bullet_x, "y": 380, "dx": speed, "dy": 0}]
+                env.state = env.progression.state(env.raw)
+                info = env.step(TacticalAction.BALANCED)[-1]
+                self.assertEqual(info["episode"]["deaths"]["by_cause"], {cause: 1})
 
     def test_exit_uses_existing_navigation_and_only_credits_wave_progress(self):
         import numpy as np
@@ -1630,6 +1880,39 @@ class OriginalTransitionTests(unittest.TestCase):
         _, _, _, _, clean_clear = stage_env.step(TacticalAction.BALANCED)
         self.assertEqual(injured_clear["reward_terms"]["stage_deathless_bonus"], 0.0)
         self.assertEqual(clean_clear["reward_terms"]["stage_deathless_bonus"], 6.0)
+
+    def test_conditional_polish_rewards_gate_on_deathless_stage_and_clear(self):
+        env = self.environment([
+            self.reply(1, "exit", [0, 0, 0], items_picked=3, seconds=30),
+            self.reply(2, "battle", [2, 0, 0], stage_cleared=1, missed_items=1, seconds=15),
+            self.reply(3, "battle", [0, 0, 0], life_lost=1, seconds=5),
+            self.reply(4, "battle", [0, 0, 0], stage_cleared=1, items_picked=1, seconds=10),
+            self.reply(5, "transition", [0, 0, 0], seconds=10),
+            self.reply(6, "transition", [0, 0, 0], pre_final_boss=1, missed_items=3, seconds=5),
+        ], profile="stage1_clear")
+        def step():
+            return env.step(TacticalAction.BALANCED)[4]
+
+        clean = step()["reward_terms"]
+        self.assertEqual(clean["items_picked"], 0)
+        self.assertAlmostEqual(clean["stage_loot_bonus"], .5 * .75)
+        self.assertAlmostEqual(clean["stage_speed_bonus"], .3 * .5)
+        step()
+        injured = step()["reward_terms"]
+        self.assertEqual(injured["stage_loot_bonus"], 0)
+        self.assertEqual(injured["stage_speed_bonus"], 0)
+        self.assertEqual((env.stage_life_lost, env.stage_items_picked, env.stage_missed_items, env.stage_seconds),
+                         (0, 0, 0, 0))
+        goal = step()
+        bonus = 3 * (.6 * .5 + .4 * (1 - 75 / 1500)) / 2
+        self.assertAlmostEqual(goal["reward_terms"]["clear_polish_bonus"], bonus)
+        ledger = goal["episode"]["reward_terms"]
+        self.assertAlmostEqual(ledger["clear_polish_bonus"], bonus)
+        self.assertAlmostEqual(ledger["stage_loot_bonus"], .375)
+        self.assertEqual(goal["episode"]["r"], sum(ledger.values()))
+        failed = self.environment([self.reply(1, "game_over", [0, 0, 0], game_over=1, items_picked=2)],
+                                  profile="stage1_clear")
+        self.assertEqual(failed.step(TacticalAction.BALANCED)[4]["reward_terms"]["clear_polish_bonus"], 0)
 
     def test_danger_shaping_uses_discounted_potential_across_decisions(self):
         env = self.environment([self.reply(1, "battle", [0, 0, 0]),

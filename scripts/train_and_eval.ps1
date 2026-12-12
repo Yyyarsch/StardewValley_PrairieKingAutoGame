@@ -43,6 +43,8 @@ if (-not (Test-Path -LiteralPath $configPath)) {
     throw "Training config not found: $configPath"
 }
 $configJson = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$evalOptions = @()
+if ([int]$configJson.n_envs -gt 1) { $evalOptions += '--parallel' }
 $outputDir = [System.IO.Path]::GetFullPath((Join-Path $projectRoot $configJson.output))
 $runsDir = Join-Path $outputDir 'runs'
 $trainLog = Join-Path $outputDir 'train.log'
@@ -127,7 +129,7 @@ try {
 
         Write-Host ("[Pipeline] === Round {0}/{1}: evaluating {2} checkpoint(s) across {3} fixed seeds ===" -f $roundNumber, $StepTargets.Count, $checkpoints.Count, $Episodes) -ForegroundColor Cyan
         $evalLines = New-Object System.Collections.Generic.List[string]
-        & $pythonExe '.\src\prairieking_training\evaluate.py' @checkpoints --episodes $Episodes --promote | ForEach-Object {
+        & $pythonExe '.\src\prairieking_training\evaluate.py' @checkpoints --episodes $Episodes --promote @evalOptions | ForEach-Object {
             $line = [string]$_
             Write-Host $line
             $evalLines.Add($line)
