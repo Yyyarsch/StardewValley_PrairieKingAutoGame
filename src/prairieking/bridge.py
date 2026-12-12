@@ -9,7 +9,7 @@ import os
 import threading
 import time
 
-from .state import Box, Combat, Direction, GameState, Scene, Track, tracked_velocity
+from .state import Box, Combat, Direction, GameState, Scene, Track, tracked_enemy
 
 
 PIPE = r"\\.\pipe\PrairieKing.ReadOnlyState.v3"
@@ -223,12 +223,14 @@ class Decoder:
                         vx = number(item["motion_x_per_tick"], -tile * 2, tile * 2) * 60
                         vy = number(item["motion_y_per_tick"], -tile * 2, tile * 2) * 60
                     elif kind == "enemy":
-                        vx, vy = tracked_velocity(bounds, old.get(identifier), native_dt, tile)
+                        health = integer(item.get("health", 1), 0, 100000)
+                        native_kind = integer(item.get("kind", 0), -100, 100)
+                        tracks.append(tracked_enemy(identifier, bounds, health, native_kind,
+                                                    old.get(identifier), native_dt, tile))
+                        continue
                     if kind == "coin" and integer(item["coin_value"], 0, 5) not in (1, 5):
                         continue
-                    health = integer(item.get("health", 1), 0, 100000) if kind == "enemy" else None
-                    native_kind = integer(item.get("kind", 0), -100, 100) if kind == "enemy" else 0
-                    tracks.append(Track(identifier, kind, bounds, 1.0, vx, vy, health, native_kind))
+                    tracks.append(Track(identifier, kind, bounds, 1.0, vx, vy))
                 return tuple(tracks)
 
             if continuous and previous.state.player is not None:

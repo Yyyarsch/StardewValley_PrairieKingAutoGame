@@ -120,6 +120,7 @@ class Track:
     vy: float = 0.0
     health: int | None = None
     native_kind: int = 0
+    aim_velocity: tuple[float, float] | None = None
 
 
 def tracked_velocity(box, previous, elapsed, tile):
@@ -129,6 +130,17 @@ def tracked_velocity(box, previous, elapsed, tile):
     px, py = previous.box.center
     vx, vy = (x - px) / elapsed, (y - py) / elapsed
     return (vx, vy) if math.hypot(vx, vy) <= tile * 12 else (0.0, 0.0)
+
+
+def tracked_enemy(identifier, box, health, kind, previous, elapsed, tile):
+    vx, vy = tracked_velocity(box, previous, elapsed, tile)
+    aim = (vx, vy)
+    # Only shot prediction may lag. Stops, starts and reversals reset the filter.
+    if previous is not None and kind >= 0 and previous.native_kind == kind:
+        ax, ay = previous.aim_velocity or (previous.vx, previous.vy)
+        if vx * previous.vx + vy * previous.vy > 0 and vx * ax + vy * ay > 0:
+            aim = (.65 * vx + .35 * ax, .65 * vy + .35 * ay)
+    return Track(identifier, "enemy", box, 1, vx, vy, health, kind, aim)
 
 
 @dataclass(frozen=True)
@@ -204,6 +216,7 @@ class TacticalContext:
     threat_distance: float = math.inf
     threat_ttc: float = math.inf
     loot: tuple[Pickup, ...] = ()
+    firing_target_id: int | None = None
 
 
 @dataclass(frozen=True)

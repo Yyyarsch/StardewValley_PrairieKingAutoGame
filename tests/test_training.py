@@ -1504,8 +1504,30 @@ class OriginalTransitionTests(unittest.TestCase):
         env.decision = effective
         env.progress = NavigationProgress(env.raw)
         env.episode_events = dict.fromkeys(EVENT_KEYS, 0)
+        env._reset_combat_stats()
         env.episode_reward_terms = dict.fromkeys((*env.weights, "danger_shaping"), 0.0)
         return env
+
+    def test_combat_diagnostics_exclude_transitions_and_weight_by_totals(self):
+        from prairieking_training.evaluate import _combat_metrics
+
+        env = self.environment([])
+        env.raw["scalars"][2:4] = [1, 10]
+        events = dict(seconds=1, damage_dealt=4, kills=1, kill_latency_sum=3)
+        receipt = dict(action=[0, 1, 0], shots_observed=2)
+        for identifier in (2, 2, 3):
+            decision = TacticalDecision((Action(),), TacticalContext(firing_target_id=identifier))
+            env._record_combat(env.raw, decision, events, receipt)
+        env.raw["guidance"]["phase"] = "transition"
+        env._record_combat(env.raw, decision, events, receipt)
+        stats = _combat_metrics([{"combat_stats": env.combat_stats},
+                                 {"combat_stats": {"damage": 3, "shots_observed": 4, "seconds": 2}}])
+        self.assertEqual(stats["damage_per_shot"], 1.5)
+        self.assertEqual(stats["damage_per_second"], 3)
+        self.assertEqual(stats["graveyard_damage_per_second"], 4)
+        self.assertEqual(stats["graveyard_kill_latency"], 3)
+        self.assertEqual(stats["target_switch_rate"], .5)
+        self.assertIsNone(_combat_metrics([{}])["damage_per_shot"])
 
     def test_room_time_penalty_increases_caps_and_resets_by_level(self):
         env = self.environment([])
@@ -1570,6 +1592,7 @@ class OriginalTransitionTests(unittest.TestCase):
         _, _, done, _, info = env.step(TacticalAction.BALANCED)
         self.assertTrue(done)
         deaths = info["episode"]["deaths"]
+        self.assertEqual(info["episode"]["combat_stats"]["trap:bullet"], 1)
         self.assertEqual(deaths, {"by_stage": {"0-4": 1, "2-8": 1},
                                   "by_cause": {"bullet": 1, "enemy_-1": 1},
                                   "flags": {"trap": 1, "item": 1, "route": 1, "rule": 1},

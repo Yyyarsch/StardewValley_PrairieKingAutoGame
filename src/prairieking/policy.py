@@ -276,12 +276,12 @@ class RulePolicy:
             following_route = self.firing_goal is not None and self.firing_target == self.target_id
             if (previous is not None and previous.hit == selected.hit
                     and urgent_hit(previous) == urgent_hit(selected)
-                    and (following_route or state.captured_at < self.keep_until and previous.utility >= selected.utility - 12)):
+                    and (following_route or state.captured_at < self.keep_until and previous.utility >= selected.utility - 6)):
                 selected = previous
             if self.no_damage_steps >= 60 and not selected.hit:
                 selected = min(shots, key=lambda shot: math.dist(position, shot.target.box.center))
             if selected.target.identifier != self.target_id:
-                self.target_id, self.keep_until = selected.target.identifier, state.captured_at + .18
+                self.target_id, self.keep_until = selected.target.identifier, state.captured_at + .12
             target = selected.target
             # Do not keep firing through a confirmed wall while lining up.
             aim = selected.direction if selected.hit else Direction.STOP
@@ -359,7 +359,7 @@ class RulePolicy:
         crowded = len(state.enemies) >= 3
         projected = [(e.box.center[0] + e.vx * .6, e.box.center[1] + e.vy * .6,
                       player.box.radius + e.box.radius) for e in state.enemies]
-        safety = {}
+        space_cache = {}
         alignment = {}
 
         def space_score(metrics):
@@ -384,9 +384,9 @@ class RulePolicy:
             if metrics is None:
                 return -math.inf
             clearance, _, endpoint_x, endpoint_y, bullet_gap = metrics
-            if metrics not in safety:
-                safety[metrics] = space_score(metrics)
-            safety_score, edge, centre = safety[metrics]
+            if metrics not in space_cache:
+                space_cache[metrics] = space_score(metrics)
+            safety_score, edge, centre = space_cache[metrics]
             # Keep repositioning even with a clear shot. In danger, clearance dominates.
             cost = boss_position_cost(state, endpoint_x, endpoint_y, boss_center) if boss and attack_mode else 0
             if mode is TacticalAction.KITE_CENTER:
@@ -427,7 +427,8 @@ class RulePolicy:
             min_loot_clearance = max(p[0] for p in positions.values() if p is not None) - player.box.radius / 2
         context = TacticalContext(attack_mode, bool(selected and selected.hit),
                                   tuple(-math.inf if p is None else p[0] for direction, p in positions.items()
-                                        if direction is not Direction.STOP), distance, ttc, loot)
+                                        if direction is not Direction.STOP), distance, ttc, loot,
+                                  selected.target.identifier if selected and selected.hit else None)
         auto_use = can_use and held == 8
 
         if not threats:

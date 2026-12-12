@@ -76,7 +76,10 @@ def tune(config, output, *, iterations, episodes, screen, seed, guard):
                "champion_iteration": champion_iteration, "screen": screen, "seed": seed,
                **{k: metrics[k] for k in ("seeds", "pre_final_boss_rate", "stall_rate",
                                          "deathless_pre_final_boss_rate", "mean_lives_lost",
-                                         "mean_stages_reached", "item_pickup_rate", "mean_goal_seconds")}}
+                                         "mean_stages_reached", "item_pickup_rate", "mean_goal_seconds",
+                                         "mean_kill_latency_seconds", "damage_per_shot", "damage_per_second",
+                                         "graveyard_damage_per_second", "graveyard_kill_latency",
+                                         "target_switch_rate", "trap_deaths_by_cause")}}
         if status in ("baseline", "promoted"):
             _replace(best, [{**contract, **row, "metrics": metrics, "seed_reports": [rows[s] for s in seeds]}])
         history.append(row)

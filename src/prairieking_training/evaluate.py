@@ -98,6 +98,9 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
                     deaths = getattr(env, "episode_deaths", None)
                     if isinstance(deaths, dict):
                         episode["deaths"] = deaths.copy()
+                    stats = getattr(env, "combat_stats", None)
+                    if isinstance(stats, dict):
+                        episode["combat_stats"] = dict(stats)
                     episode.update(victory=0, pre_final_boss=0, stalled=1, stall_detail=detail,
                                    terminal_reason="navigation_stalled", time_limit=0,
                                    r=sum(reward_terms.values()), levels=sorted(levels))
@@ -120,6 +123,26 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
             finally:
                 stopped.set()
     return reports
+
+
+def _combat_metrics(reports):
+    # Older champions have no shot receipts. Never treat missing data as zero.
+    stats = Counter()
+    complete = all("combat_stats" in r for r in reports)
+    if complete:
+        for report in reports:
+            stats.update(report["combat_stats"])
+
+    def ratio(total, count):
+        return stats[total] / stats[count] if stats[count] else None
+
+    return {"damage_per_shot": ratio("damage", "shots_observed"),
+            "damage_per_second": ratio("damage", "seconds"),
+            "graveyard_damage_per_second": ratio("grave_damage", "grave_seconds"),
+            "graveyard_kill_latency": ratio("grave_latency", "grave_kills"),
+            "target_switch_rate": ratio("target_switches", "target_pairs"),
+            "trap_deaths_by_cause": {key[5:]: n for key, n in stats.items()
+                                     if key.startswith("trap:")} if complete else None}
 
 
 def _aggregate_reports(reports, seed_list):
@@ -145,7 +168,7 @@ def _aggregate_reports(reports, seed_list):
     picked = sum(r["items_picked"] for r in reports)
     drops = picked + sum(r["missed_items"] for r in reports)
     return {"origin": "stardew-original", "episodes": episodes, "seed_start": seed_list[0], "seeds": seed_list,
-        "deaths": {**breakdown, "failed_seeds": failed_seeds},
+        "deaths": {**breakdown, "failed_seeds": failed_seeds}, **_combat_metrics(reports),
         "goal": "stop before final boss lethal hit; not a recorded game victory",
         "pre_final_boss_rate": len(goals) / episodes,
         "mean_stages_reached": sum(episode_progress(r)["reached_stages"] if r["levels"] else 0

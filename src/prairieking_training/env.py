@@ -1,5 +1,6 @@
 """Gymnasium client for actual original-game processes. No simulator or fallback."""
 
+from collections import Counter
 import json
 import math
 import socket
@@ -13,7 +14,7 @@ import numpy as np
 
 from prairieking.real_observation import BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, bounded, encode_observation, validate_native
 from prairieking.policy import RulePolicy, stationary_contact
-from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_velocity
+from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_enemy
 
 STALL_REQUESTS = 1200
 EVENT_KEYS = frozenset({
@@ -67,8 +68,7 @@ class RuleController:
             w, h = item["width"], item["height"]
             # Native Rectangle.Center uses integer division for odd widths.
             box = Box(item["x"] - w // 2, item["y"] - h // 2, w, h)
-            vx, vy = tracked_velocity(box, old.get(item["id"]), dt, tile)
-            enemies.append(Track(item["id"], "enemy", box, 1, vx, vy, item["health"], item["kind"]))
+            enemies.append(tracked_enemy(item["id"], box, item["health"], item["kind"], old.get(item["id"]), dt, tile))
         bullets = tuple(Track(b["id"], "bullet", Box(b["x"], b["y"], max(2, tile / 6), max(2, tile / 6)),
                               1, b["dx"] * 60, b["dy"] * 60) for b in raw["enemy_bullets"])
         coins = tuple(Track(p["id"], "coin", Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile), 1)
@@ -340,6 +340,7 @@ class OriginalGameEnv(gym.Env):
         self.progress = NavigationProgress(self.raw)
         self.steps, self.finished, self.policy_return = 0, False, 0.0
         self.episode_events = dict.fromkeys(EVENT_KEYS, 0)
+        self._reset_combat_stats()
         self._deaths(reset=True)
         self.episode_reward_terms = dict.fromkeys((*self.weights, "danger_shaping"), 0.0)
         packet, _ = self._advance_rules(packet)
@@ -418,6 +419,31 @@ class OriginalGameEnv(gym.Env):
             self.episode_reward_terms[key] += value
         return terms
 
+    def _reset_combat_stats(self):
+        self.combat_stats = Counter()
+        self.last_firing_target = None
+
+    def _record_combat(self, before, decision, events, receipt):
+        # Classify by the phase that consumed the command, including the last hit.
+        if before["guidance"]["phase"] != "battle":
+            self.last_firing_target = None
+            return
+        stats = self.combat_stats
+        stats["seconds"] += events["seconds"]
+        stats["damage"] += events["damage_dealt"]
+        stats["shots_observed"] += receipt["shots_observed"]
+        world, wave = before["scalars"][2:4]
+        if world == 1 and 9 <= wave <= 11:
+            stats["grave_seconds"] += events["seconds"]
+            stats["grave_damage"] += events["damage_dealt"]
+            stats["grave_kills"] += events["kills"]
+            stats["grave_latency"] += events["kill_latency_sum"]
+        target = decision.context.firing_target_id if receipt["action"][1] else None
+        if target is not None and self.last_firing_target is not None:
+            stats["target_pairs"] += 1
+            stats["target_switches"] += int(target != self.last_firing_target)
+        self.last_firing_target = target
+
     def _deaths(self, *, reset=False):
         if reset or getattr(self, "episode_deaths", None) is None:
             self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "last": None}
@@ -432,6 +458,7 @@ class OriginalGameEnv(gym.Env):
         tags = []
         if decision is not None and sum(g > 0 for g in decision.context.clearance) <= 1:
             tags.append("trap")
+            self.combat_stats["trap:" + cause] += count
         if RulePolicy._can_use_item(before) and before["held_item"] in (2, 3, 4, 5, 6, 7, 9, 10):
             tags.append(f"item:{before['held_item']}")
         if "route around" in reason or "recovery" in reason:
@@ -457,6 +484,7 @@ class OriginalGameEnv(gym.Env):
         receipt = input_receipt(packet, action, ticks)
         before_state, before_decision = self.state, self.decision
         rule_reason = self.progression.last_reason
+        self._record_combat(before, before_decision, events, receipt)
         self.read(packet)
         if events["life_lost"]:
             self._record_loss(before, before_state, before_decision, rule_reason, int(events["life_lost"]))
@@ -560,7 +588,7 @@ class OriginalGameEnv(gym.Env):
             info["episode"] = {"r": float(sum(self.episode_reward_terms.values())), "l": self.steps,
                                "policy_return": self.policy_return, "reward_terms": self.episode_reward_terms.copy(),
                                "time_limit": False, "terminal_reason": reason, "levels": sorted(self.levels),
-                               "deaths": self._deaths().copy(),
+                               "deaths": self._deaths().copy(), "combat_stats": dict(self.combat_stats),
                                "item_pickup_rate": self.episode_events["items_picked"] / drops if drops else None,
                                **self.episode_events}
         return self._observation(), reward, terminated, False, info

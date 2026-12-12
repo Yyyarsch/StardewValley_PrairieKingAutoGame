@@ -52,6 +52,38 @@ class ShootingTests(unittest.TestCase):
                          obstacles=(wall,), shot_obstacles=(wall,), tile_size=48,
                          combat=Combat(108, 348, 0, .3, 1, 180, 120, patterns))
 
+    def test_aim_smoothing_preserves_raw_velocity_and_resets_on_turn(self):
+        from prairieking.state import tracked_enemy
+
+        old = Track(1, "enemy", Box(100, 100, 24, 24), 1, vx=100)
+        moving = tracked_enemy(1, Box(106, 100, 24, 24), 3, 0, old, .05, 48)
+        self.assertEqual(moving.vx, 120)
+        self.assertEqual(moving.aim_velocity, (113, 0))
+        back = tracked_enemy(1, old.box, 3, 0, moving, .05, 48)
+        self.assertEqual(back.aim_velocity, (-120, 0))
+
+    def test_collinear_bonus_counts_unique_hits_per_ray_not_spread(self):
+        base = self.blocked_state()
+        rays = ((12, 12, 480, 0), (12, 12, 0, -480))
+        profile = replace(base.combat, shot_patterns=((Direction.RIGHT, rays),))
+        first = Track(1, "enemy", Box(204, 336, 48, 48), 1)
+        second = replace(first, identifier=2, box=Box(300, 336, 48, 48))
+        other = replace(second, box=Box(96, 120, 48, 48))
+        arena = replace(base, combat=profile, enemies=(first,), shot_obstacles=())
+        score = solutions(arena)[0].utility
+        self.assertAlmostEqual(solutions(replace(arena, enemies=(first, second)))[0].utility, score + 4)
+        self.assertAlmostEqual(solutions(replace(arena, enemies=(first, other)))[0].utility, score)
+
+    def test_distant_fast_graze_is_discounted_but_still_fires(self):
+        base = self.blocked_state()
+        profile = replace(base.combat, shot_patterns=((Direction.RIGHT, ((12, 12, 480, 0),)),))
+        def shot(speed):
+            enemy = Track(1, "enemy", Box(360, 371, 24, 24), 1, vx=speed)
+            return solutions(replace(base, combat=profile, enemies=(enemy,), shot_obstacles=()))[0]
+        fast, slow = shot(80), shot(79.99)
+        self.assertTrue(fast.hit and slow.hit)
+        self.assertAlmostEqual(slow.utility - fast.utility, 10)
+
     def test_closing_heavy_enemy_outscores_distant_one_hit_target(self):
         base = self.blocked_state()
         close = Track(2, "enemy", Box(156, 336, 48, 48), 1, vx=-120, health=4)
