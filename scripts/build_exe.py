@@ -21,7 +21,7 @@ import zipfile
 from bundle_manifest import BRIDGE, MANIFEST_NAME, bridge_files, build_inputs, changed_inputs, read_manifest, source_id
 
 
-VERSION = "1.0"
+VERSION = "1.0.2"
 
 
 def write_version_file(work):
