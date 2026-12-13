@@ -66,12 +66,12 @@ class DesktopSession:
         return self
 
     def command(self, name, value=None):
-        if name not in ("takeover", "cancel", "request", "stop"):
+        if name not in ("takeover", "resume", "cancel", "request", "stop"):
             raise ValueError("Unknown product command")
         with self._lock:
             self._revision += 1
             self.control_gate.clear()
-            if name == "takeover":
+            if name in ("takeover", "resume"):
                 self._interacting = False
             if name == "stop":
                 self.stop.set()
@@ -214,6 +214,12 @@ class DesktopSession:
                             serial += 1
                             offer_id, offered = serial, context
                             self._publish(offer_id=offer_id)
+                    elif name == "resume" and not authorized:
+                        declined = None
+                        if context is not None and self.view().ready:
+                            approved, authorized, approved_after = context, True, time.monotonic()
+                            offer_id = 0
+                            self._publish(offer_id=0, status="已收到继续接管，等待确认后的新状态；尚未发送按键", force_report=True)
                     elif (name == "takeover" and type(value) is int and value == offer_id
                           and offer_id and offered == context and self.view().ready):
                         approved, authorized, approved_after = offered, True, time.monotonic()

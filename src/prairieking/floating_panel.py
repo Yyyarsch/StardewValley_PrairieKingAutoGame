@@ -519,7 +519,7 @@ class FloatingPanel:
         window.protocol("WM_DELETE_WINDOW", self.hide_surface if kind == "menu" else self.cancel)
         left, top, right, bottom = work_area(self.root)
         margin = self.dp(12)
-        width = min(self.dp(135 if kind == "menu" else 300), right - left - 2 * margin)
+        width = min(self.dp(156 if kind == "menu" else 300), right - left - 2 * margin)
         x = max(left + margin, min(anchor_x - width // 2, right - width - margin))
         above = False
         if kind == "offer":
@@ -535,9 +535,10 @@ class FloatingPanel:
             body = tk.Frame(window, bg=BG, highlightthickness=1, highlightbackground=INK)
             body.pack(fill="both", expand=True)
         if kind == "menu":
-            self.button(body, "取消", self.hide_surface).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
-            self.button(body, "取消接管", self.cancel).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(3)))
-            self.button(body, "退出", self.close).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(5)))
+            self.button(body, "Cancel", self.hide_surface).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
+            self.button(body, "Resume Takeover", self.resume_takeover).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(3)))
+            self.button(body, "Stop Takeover", self.cancel).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(3)))
+            self.button(body, "Exit", self.close).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(5)))
         elif kind == "error":
             text = ("观察已停止。\n" + (self.session.view().error or "未知异常").splitlines()[0][:180]
                     + "\n\n详细错误已输出到运行终端。")
@@ -582,6 +583,10 @@ class FloatingPanel:
         # Keep the interaction gate closed until the decision is queued.
         self.hide_surface(release=False)
         self.session.command("takeover", offer_id)
+
+    def resume_takeover(self):
+        self.hide_surface(release=False)
+        self.session.command("resume")
 
     def cancel(self):
         self.session.command("cancel")

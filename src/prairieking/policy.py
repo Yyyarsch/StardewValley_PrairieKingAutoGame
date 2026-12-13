@@ -104,15 +104,21 @@ class RulePolicy:
 
         box = state.player.box
         position = box.center
-        if self.exit_anchor is None or math.dist(position, self.exit_anchor) >= 24:
+        displacement = math.dist(position, self.exit_anchor) if self.exit_anchor else 0
+        if self.exit_anchor is None or displacement >= 24:
             self._reset_exit_recovery()
             self.exit_anchor = position
-        elif self.exit_last_move is not Direction.STOP or "follow exit" in action.reason:
+        else:
             self.exit_stuck_steps = min(self.exit_stuck_steps + 1, 6)
             self.exit_travel_x += abs(position[0] - self.exit_last_position[0])
             self.exit_travel_y += abs(position[1] - self.exit_last_position[1])
-        else:
-            self.exit_stuck_steps = 0
+            # Six desktop snapshots may span just six ticks (18 px), not
+            # the 18 ticks of six training requests. Don't interrupt a clean leg.
+            if (self.exit_stuck_steps >= 6 and displacement >= 6
+                    and math.dist(position, self.exit_last_position) >= 1
+                    and displacement >= .9 * (self.exit_travel_x + self.exit_travel_y)):
+                self._reset_exit_recovery()
+                self.exit_anchor = position
 
         speed = state.combat.move_speed if state.combat is not None else self.move_speed
         distance = speed * command_seconds
@@ -220,7 +226,10 @@ class RulePolicy:
         if clearing:
             self.target_id = None
             if hold_target is None:
+                previous_choice = self.shop.choice
                 action = self.shop.choose(state, command_seconds=command_seconds) or exit_action(state)
+                if previous_choice != self.shop.choice:
+                    self._reset_exit_recovery()
                 action = self._recover_exit(state, action, command_seconds)
                 return TacticalDecision((action,), TacticalContext(loot=loot))
             # Progression rewards can change rooms on contact. Collect ordinary
@@ -276,12 +285,12 @@ class RulePolicy:
             following_route = self.firing_goal is not None and self.firing_target == self.target_id
             if (previous is not None and previous.hit == selected.hit
                     and urgent_hit(previous) == urgent_hit(selected)
-                    and (following_route or state.captured_at < self.keep_until and previous.utility >= selected.utility - 6)):
+                    and (following_route or state.captured_at < self.keep_until and previous.utility >= selected.utility - 12)):
                 selected = previous
             if self.no_damage_steps >= 60 and not selected.hit:
                 selected = min(shots, key=lambda shot: math.dist(position, shot.target.box.center))
             if selected.target.identifier != self.target_id:
-                self.target_id, self.keep_until = selected.target.identifier, state.captured_at + .12
+                self.target_id, self.keep_until = selected.target.identifier, state.captured_at + .18
             target = selected.target
             # Do not keep firing through a confirmed wall while lining up.
             aim = selected.direction if selected.hit else Direction.STOP

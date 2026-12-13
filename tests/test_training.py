@@ -1261,6 +1261,44 @@ class ShopChoiceTests(unittest.TestCase):
                     self.assertIs(DIRECTIONS[action[0]], normal_move)
                     self.assertNotIn("exit recovery", controller.last_reason)
 
+    def test_stationary_reward_with_stop_route_recovers_after_six_intervals(self):
+        controller = RuleController()
+        raw = self.packet(coins=0)
+        raw["scalars"][17] = 0
+        raw["enemies"] = raw["store"] = []
+        raw["guidance"].update(phase="reward", exit={"x": 384, "y": 480, "dx": 0, "dy": 0})
+        with patch("prairieking.policy.exit_action", return_value=Action(reason="destination is blocked")):
+            for _ in range(6):
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], Direction.STOP)
+            action, _ = native_action(controller, raw)
+            self.assertIs(DIRECTIONS[action[0]], Direction.DOWN)
+            self.assertIn("exit recovery", controller.last_reason)
+
+    def test_small_forward_steps_do_not_trigger_exit_escape(self):
+        controller = RuleController()
+        raw = self.packet(coins=0)
+        raw["enemies"] = raw["store"] = []
+        with patch("prairieking.navigation.exit_action", return_value=Action(Direction.RIGHT)):
+            for _ in range(18):
+                raw["player"][0] += 3
+                raw["guidance"]["combat"]["sprite_x"] += 3
+                action, _ = native_action(controller, raw)
+                self.assertIs(DIRECTIONS[action[0]], Direction.RIGHT)
+                self.assertNotIn("exit recovery", controller.last_reason)
+
+    def test_stationary_shop_skips_only_the_blocked_offer_even_with_move_commands(self):
+        controller = RuleController()
+        raw = self.packet()
+        raw["enemies"] = []
+        with patch("prairieking.navigation.exit_action", return_value=Action(Direction.LEFT)):
+            for _ in range(30):
+                native_action(controller, raw)
+                self.assertIn("type=6", controller.last_reason)
+            native_action(controller, raw)
+            self.assertIn("stationary for 30", controller.last_reason)
+            self.assertIn("type=0", controller.last_reason)
+
     def test_shop_exit_recovery_breaks_nine_pixel_horizontal_oscillation(self):
         controller = RuleController()
         raw = self.packet(coins=0)
@@ -1440,6 +1478,26 @@ class ShopChoiceTests(unittest.TestCase):
                 self.assertEqual(raw["scalars"][1], 18)
                 native_action(controller, raw)
                 self.assertIn("no affordable supported upgrade", controller.last_reason)
+
+    def test_shop_auto_skips_persistently_blocked_offer_for_desktop_and_training(self):
+        controller = RuleController()
+        raw = self.offset_shop_packet(player=(264, 648, 24, 24))
+        raw["scalars"][1] = 15
+        # A fence tile at col 10, row 6 (x=480..528, y=288..336) overlaps the
+        # 15-coin bullet damage offer at (492, 312).
+        raw["guidance"]["blocked"] = [6 * 16 + 10]
+        for index in range(9):
+            action, _ = native_action(controller, raw)
+            if index < 6:
+                self.assertEqual(list(action), [0, 0, 0])
+            else:
+                self.assertIn("exit recovery", controller.last_reason)
+            self.assertIn("type=6", controller.last_reason)
+            self.assertIn("destination is blocked", controller.last_reason)
+        action, _ = native_action(controller, raw)
+        self.assertNotEqual(action[0], 0)
+        self.assertIn("shop skip: destination is blocked", controller.last_reason)
+        self.assertIn("type=0", controller.last_reason)
 
 
 class OriginalRewardObservationTests(unittest.TestCase):

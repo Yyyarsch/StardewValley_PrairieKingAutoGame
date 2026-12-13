@@ -37,6 +37,9 @@ class ShopDecision:
         self.choice = None
         self.contact_direction = Direction.STOP
         self.contact_steps = 0
+        self.blocked_steps = 0
+        self.stationary_at = None
+        self.stationary_steps = 0
 
     def _finish_choice(self):
         self.excluded.add(self.choice[:3])
@@ -115,6 +118,15 @@ class ShopDecision:
         if offer["price"] > coins:
             return None, "shop price changed; "
         contacting = self.contact_direction is not Direction.STOP
+        # Direction commands can be accepted even when native collision
+        # prevents motion. Only count displacement while pursuing this offer.
+        position = state.player.box.center
+        if self.stationary_at is None or math.dist(position, self.stationary_at) >= 1:
+            self.stationary_at, self.stationary_steps = position, 0
+        elif not contacting:
+            self.stationary_steps += 1
+            if self.stationary_steps >= 30:
+                return None, "shop skip: stationary for 30 decisions; "
         if contacting and self.contact_steps == 0:
             return None, "shop skip: contact attempt ended without purchase; "
         # Keep every other product/merchant blocking; only approach the choice.
@@ -126,6 +138,12 @@ class ShopDecision:
                             contact_direction=self.contact_direction)
         if route.reason == SHOP_CONTACT_BLOCKED or (contacting and route.move is Direction.STOP):
             return None, "shop skip: contact path became blocked; "
+        if route.move is Direction.STOP:
+            self.blocked_steps += 1
+            if self.blocked_steps >= 10:
+                return None, f"shop skip: {route.reason}; "
+        else:
+            self.blocked_steps = 0
         if route.reason == SHOP_CONTACT:
             if not contacting:
                 self.contact_direction = route.move

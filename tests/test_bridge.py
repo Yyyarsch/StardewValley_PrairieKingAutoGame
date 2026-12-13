@@ -256,7 +256,7 @@ class SessionPermissionTests(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        with patch.object(module, "load_policy", return_value=(RulePolicy(), "isolated rule fixture")), \
+        with patch.object(module, "desktop_policy", return_value=(RulePolicy(), "isolated rule fixture")), \
                 patch.object(module, "LatestBridge", Source), patch.object(module, "WindowsDesktop", Desktop), \
                 patch.object(module, "LiveController", Controller), patch.object(sys, "stdout", io.StringIO()):
             session = module.DesktopSession().start()

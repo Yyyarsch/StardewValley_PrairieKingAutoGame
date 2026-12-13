@@ -14,7 +14,7 @@ import numpy as np
 
 from prairieking.real_observation import BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, bounded, encode_observation, validate_native
 from prairieking.policy import RulePolicy, stationary_contact
-from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_enemy
+from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_velocity
 
 STALL_REQUESTS = 1200
 EVENT_KEYS = frozenset({
@@ -68,7 +68,8 @@ class RuleController:
             w, h = item["width"], item["height"]
             # Native Rectangle.Center uses integer division for odd widths.
             box = Box(item["x"] - w // 2, item["y"] - h // 2, w, h)
-            enemies.append(tracked_enemy(item["id"], box, item["health"], item["kind"], old.get(item["id"]), dt, tile))
+            vx, vy = tracked_velocity(box, old.get(item["id"]), dt, tile)
+            enemies.append(Track(item["id"], "enemy", box, 1, vx, vy, item["health"], item["kind"]))
         bullets = tuple(Track(b["id"], "bullet", Box(b["x"], b["y"], max(2, tile / 6), max(2, tile / 6)),
                               1, b["dx"] * 60, b["dy"] * 60) for b in raw["enemy_bullets"])
         coins = tuple(Track(p["id"], "coin", Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile), 1)
