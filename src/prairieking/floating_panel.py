@@ -572,7 +572,7 @@ class FloatingPanel:
         self.surface.withdraw()
         try:
             info = self.session.model_info()
-            SetupWindow(self.root, *inspect_setup(info), info)
+            SetupWindow(self.root, *inspect_setup(info), info, manual=True)
         finally:
             self.checking = False
             self.hide_surface()

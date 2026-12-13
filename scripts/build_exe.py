@@ -49,7 +49,11 @@ def package_release(root, artifact, model_dir):
             or (policy.get("evaluation") or {}).get("selection") != "same-seed-deathless-v1"
             or policy.get("sha256") != hashlib.sha256(weights.read_bytes()).hexdigest()):
         raise SystemExit("Expected a matching promoted tactical model pair.")
-    files = {artifact.name: artifact, "models/policy.npz": weights,
+    guide = root / "docs" / "使用说明.txt"
+    if not guide.is_file():
+        raise SystemExit(f"Missing release guide: {guide}")
+    files = {artifact.name: artifact, "使用说明.txt": guide,
+             "models/policy.npz": weights,
              "models/policy.json": model_dir / "policy.json",
              **{f"{BRIDGE}/{p.name}": p for p in bridge_files(root)}}
     destination = artifact.parent / f"PrairieKing-v{VERSION}-win-x64.zip"
