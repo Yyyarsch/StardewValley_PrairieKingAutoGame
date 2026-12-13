@@ -159,7 +159,7 @@ class FloatingPanel:
         scale = max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72))
         self.dp = lambda value: round(value * scale)
         self.size = self.dp(200)
-        self.closing = self.dragging = self.checking = False
+        self.closing = self.dragging = False
         self.pressed = self.hovered = False
         self.drag_origin = None
         self.ignore_pointer_until = 0.0
@@ -519,7 +519,7 @@ class FloatingPanel:
         window.protocol("WM_DELETE_WINDOW", self.hide_surface if kind == "menu" else self.cancel)
         left, top, right, bottom = work_area(self.root)
         margin = self.dp(12)
-        width = min(self.dp(200 if kind == "menu" else 300), right - left - 2 * margin)
+        width = min(self.dp(135 if kind == "menu" else 300), right - left - 2 * margin)
         x = max(left + margin, min(anchor_x - width // 2, right - width - margin))
         above = False
         if kind == "offer":
@@ -535,10 +535,8 @@ class FloatingPanel:
             body = tk.Frame(window, bg=BG, highlightthickness=1, highlightbackground=INK)
             body.pack(fill="both", expand=True)
         if kind == "menu":
-            tk.Label(body, text=self.session.view().mode, bg=BG, fg=INK, wraplength=self.dp(175)).pack(pady=5)
-            self.button(body, "环境检查", self.check_environment).pack(fill="x", padx=self.dp(5))
-            self.button(body, "返回手柄", self.hide_surface).pack(fill="x", padx=self.dp(5), pady=2)
-            self.button(body, "取消接管", self.cancel).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
+            self.button(body, "取消", self.hide_surface).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
+            self.button(body, "取消接管", self.cancel).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(3)))
             self.button(body, "退出", self.close).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(5)))
         elif kind == "error":
             text = ("观察已停止。\n" + (self.session.view().error or "未知异常").splitlines()[0][:180]
@@ -565,17 +563,6 @@ class FloatingPanel:
         self.surface_native = NativeOverlay(window, taskbar=(kind == "error"))
         window.deiconify()
         self.ignore_pointer_until = time.monotonic() + .2
-
-    def check_environment(self):
-        from .setup_window import SetupWindow, inspect_setup
-        self.checking = True
-        self.surface.withdraw()
-        try:
-            info = self.session.model_info()
-            SetupWindow(self.root, *inspect_setup(info), info, manual=True)
-        finally:
-            self.checking = False
-            self.hide_surface()
 
     def hide_surface(self, release=True):
         self.surface_generation += 1
@@ -609,9 +596,6 @@ class FloatingPanel:
             self.root.after(500, self.keep_topmost)
 
     def poll(self):
-        if self.checking:
-            self.root.after(100, self.poll)
-            return
         if self.closing:
             if self.session.finished.is_set():
                 self.root.destroy()

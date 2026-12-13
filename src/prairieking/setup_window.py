@@ -47,8 +47,8 @@ def _trim_path(path, limit=42):
 
 
 class SetupWindow:
-    def __init__(self, root, game, results, model_info, *, manual=False):
-        self.game, self.model_info, self.manual = game, model_info, manual
+    def __init__(self, root, game, results, model_info):
+        self.game, self.model_info = game, model_info
         self.enter = self.busy = False
         self.cancel_btn = None
         self.window = w = tk.Toplevel(root, bg=INK, padx=2, pady=2)
@@ -163,7 +163,7 @@ class SetupWindow:
         else:
             self._btn(actions, "启动 SMAPI", self.launch, primary=True).pack(side="left", fill="x", expand=True)
             self._btn(actions, "重新检测", self.refresh).pack(side="left", padx=(8, 0))
-            self._btn(actions, "关闭" if self.manual else "进入助手", self.finish).pack(side="left", padx=(8, 0))
+            self._btn(actions, "进入助手", self.finish).pack(side="left", padx=(8, 0))
         self._center()
 
     def guide(self):
@@ -180,7 +180,7 @@ class SetupWindow:
         else:
             results = check.run_checks(self.game, self.model_info)
         ok = not any(r.status == "error" for r in results if r.name != "战术模型")
-        self.show(results, done=(auto_enter and ok and not self.manual))
+        self.show(results, done=(auto_enter and ok))
 
     def change(self):
         path = filedialog.askdirectory(parent=self.window, mustexist=True)
