@@ -79,6 +79,54 @@ class WindowsDesktop:
         finally:
             self.kernel32.CloseHandle(handle)
 
+    def game_pids(self):
+        """Include background and minimized instances, even before a window appears."""
+        class Entry(ctypes.Structure):
+            _fields_ = [(name, wintypes.DWORD) for name in ("size", "usage", "pid")] + [
+                ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("name", wintypes.WCHAR * 260)]
+
+        kernel = self.kernel32
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        for fn in (kernel.Process32FirstW, kernel.Process32NextW):
+            fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        snap = kernel.CreateToolhelp32Snapshot(2, 0)
+        if snap == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = Entry(size=ctypes.sizeof(Entry))
+            found = []
+            more = kernel.Process32FirstW(snap, ctypes.byref(entry))
+            while more:
+                if entry.name.lower() in GAME_EXECUTABLES:
+                    found.append(entry.pid)
+                more = kernel.Process32NextW(snap, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(ctypes.get_last_error())
+            return found
+        finally:
+            kernel.CloseHandle(snap)
+
+    def elevated(self, pid):
+        api = ctypes.WinDLL("advapi32", use_last_error=True)
+        api.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        api.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        process = self.kernel32.OpenProcess(0x1000, False, pid)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        token, value, size = wintypes.HANDLE(), wintypes.DWORD(), wintypes.DWORD()
+        try:
+            if not api.OpenProcessToken(process, 8, ctypes.byref(token)) or not api.GetTokenInformation(
+                    token, 20, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return bool(value.value)
+        finally:
+            if token:
+                self.kernel32.CloseHandle(token)
+            self.kernel32.CloseHandle(process)
+
     def foreground_game_window(self):
         """Bind the actual foreground HWND; a game window may have no caption."""
         handle = self.user32.GetForegroundWindow()

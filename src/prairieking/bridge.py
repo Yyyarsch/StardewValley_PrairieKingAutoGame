@@ -193,6 +193,13 @@ class Decoder:
             dt = captured_at - previous.state.captured_at if previous else 0
             continuous = previous and (previous.pid, *previous.context) == context and 0 < dt < .4
             native = packet.get("native")
+            # Optional model data must not invalidate an otherwise verified rule frame.
+            if native is not None:
+                from .real_observation import validate_native
+                try:
+                    validate_native(native)
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    native = None
             prior_native = previous.state.native if continuous else None
             native_dt = dt
             if type(native) is dict and type(prior_native) is dict:

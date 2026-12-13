@@ -11,7 +11,8 @@ import traceback
 from .bridge import LatestBridge
 from .windows import WindowUnavailable, WindowsDesktop
 from .controller import LiveController
-from .model_policy import PolicyUnavailable, load_policy
+from .model_policy import PolicyUnavailable, desktop_policy
+from .policy import RulePolicy
 from .state import Scene
 
 
@@ -21,6 +22,7 @@ MAX_OFFER_AGE = .25
 
 @dataclass(frozen=True)
 class PanelState:
+    mode: str = ""
     input_keys: tuple = ()
     input_presses: tuple = ()
     input_ack_at: float = 0.0
@@ -38,7 +40,8 @@ class PanelState:
 
 
 class DesktopSession:
-    def __init__(self):
+    def __init__(self, initial_policy=None):
+        self.initial_policy = initial_policy
         self.stop = threading.Event()
         self.finished = threading.Event()
         self.wake = threading.Event()
@@ -51,6 +54,12 @@ class DesktopSession:
         self._reported_status = None
         self._reported_at = 0.0
         self.thread = threading.Thread(target=self._run, name="PrairieObservation", daemon=True)
+
+    def model_info(self):
+        policy, description = self.initial_policy
+        current = self.view().mode
+        version = policy.document["engine"]["game_version"] if hasattr(policy, "document") else ""
+        return ("" if current and current != description else version, current or description)
 
     def start(self):
         self.thread.start()
@@ -184,8 +193,8 @@ class DesktopSession:
             desktop = WindowsDesktop()
             desktop.set_dpi_awareness()
             self._publish(status="状态桥 v8.2 / 协议 3；模型推理扩展需要模组 0.4.2", force_report=True)
-            policy, policy_description = load_policy()
-            self._publish(status=policy_description, force_report=True)
+            policy, policy_description = self.initial_policy or desktop_policy()
+            self._publish(mode=policy_description, status=policy_description, force_report=True)
             source = LatestBridge(notify=self.wake).start()
             while not self.stop.is_set():
                 self.wake.clear()
@@ -332,14 +341,6 @@ class DesktopSession:
                     self._publish(status="已确认接管，等待 50 毫秒内的新状态")
                     self.wake.wait(.05)
                     continue
-                if hasattr(policy, "validate_state"):
-                    try:
-                        policy.validate_state(state)
-                    except PolicyUnavailable as error:
-                        pause()
-                        self._publish(status=str(error))
-                        self.wake.wait(.05)
-                        continue
                 if controller is None:
                     # Only this run's yes and a fresh controllable state allow a worker.
                     controller = LiveController(target, (client.width, client.height), self.control_gate)
@@ -379,7 +380,9 @@ class DesktopSession:
                     action = replace(policy.choose(state), valid_for=MAX_FRAME_AGE)
                 except PolicyUnavailable as error:
                     pause()
-                    self._publish(status=str(error))
+                    policy = RulePolicy()
+                    policy_description = f"{error}，已切换纯规则模式"
+                    self._publish(mode=policy_description, status=policy_description, force_report=True)
                     self.wake.wait(.05)
                     continue
                 with self._lock:

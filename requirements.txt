@@ -1,8 +1,7 @@
-# Install on Windows with Python 3.12 (64-bit):
+# Desktop sources on Windows with Python 3.10–3.13 (64-bit):
 # python -m pip install -r requirements.txt
-# NumPy 2.5.4 requires Python 3.12 or newer.
-numpy==2.5.4
-opencv-python==5.0.0.93
+numpy>=1.26,<3
+opencv-python>=4.8,<6
 
 # OpenCV/NumPy render the gamepad artwork only. Gameplay uses the SMAPI state bridge.
 # SMAPI and the build-only .NET SDK are not pip packages; see README.md.

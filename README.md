@@ -1,4 +1,4 @@
-# Prairie King 自动游玩助手（测试中）
+# Prairie King 自动游玩助手 v1.0
 
 <p align="center">
   <img src="assets/ui/gamepad.png" alt="Prairie King 悬浮手柄图标" width="160">
@@ -7,7 +7,9 @@
 这是一款面向《星露谷物语》街机小游戏 **「草原之王的旅程」** 的自动游玩助手。  
 它只读取小游戏状态，不会修改存档，也**绝不会在你点击同意（`yes`）前私自按键**。
 
-> 当前仍在测试中，暂未打包为独立 `.exe`，请按下方步骤通过现有项目目录直接运行。
+Windows 64 位发布包 `PrairieKing-v1.0-win-x64.zip` 包含桌面助手、战术模型和只读模组。使用发布版无需安装 Python。
+
+[查看版本更新日志与已知问题](CHANGELOG.md)
 
 ---
 
@@ -29,43 +31,34 @@
 
 ---
 
-## 0 基础安装步骤
+## 安装发布版
 
 ### 准备条件
 
 - **系统**：Windows 10 / 11（64 位）
-- **游戏**：《星露谷物语》+ **SMAPI**（配套模组基于游戏 `1.6.15` 与 SMAPI `4.5.2` 构建）
-- **Python**：64 位 **Python 3.12**（安装时请勾选底部的 **`Add python.exe to PATH`**，并保留默认的 **`tcl/tk and IDLE`**）
+- **游戏**：《星露谷物语》+ **SMAPI 4.0.0 或以上**。游戏更新后，助手会检查只读桥提供的状态是否兼容。
 
-### 安装三步走
+### 首次安装
 
-1. **安装 SMAPI**（已安装过可跳过）  
-   若本地项目已自带安装包，运行 `build/tools/smapi-4.5.2/SMAPI 4.5.2 installer/install on Windows.bat`，按提示选择游戏目录即可。
+1. 安装或解压发布包，运行 `PrairieKing.exe`，无需安装 Python。可选的 `models` 文件夹放在 EXE 旁。
+2. 如出现环境检查，确认游戏目录并关闭游戏，点击“一键自动补全”。缺少 SMAPI 4 或更高版本时，按官方安装器提示完成安装。助手会安装配套只读桥。
+3. 重新检测后进入助手，或启动 SMAPI。右键手柄可随时打开“环境检查”。模型缺失或不兼容时自动使用内置规则。
 
-2. **安装配套只读模组**  
-   将项目中的 **`build/bridge/PrairieKingStateBridge`** 整个文件夹复制到《星露谷物语》安装目录下的 **`Mods`** 文件夹里。  
-   - 放好后打开 `Mods/PrairieKingStateBridge`，能看到 `manifest.json` 和 `PrairieKingStateBridge.dll` 即表示正确。  
-   - *若刚克隆源码、本地还没有该文件夹，请先按[开发文档](docs/DEVELOPMENT.md#构建模组)构建模组。*
+### 从源码运行（可选）
 
-3. **安装 Python 依赖**  
-   在**项目根目录**空白处右键 →「在终端中打开」（或用 PowerShell 进入项目目录），运行：
+建议使用 64 位 Python 3.10–3.13，安装时保留 Tcl/Tk。按[开发文档](docs/DEVELOPMENT.md#构建模组)构建只读模组并按上面的步骤安装。在项目根目录运行以下命令。
 
-   ```powershell
-   python -m pip install -r requirements.txt
-   ```
+```powershell
+python -m pip install -r requirements.txt
+python main.py
+```
 
 ---
 
 ## 使用与接管教程
 
 1. **启动游戏**：双击游戏目录里的 **`StardewModdingAPI.exe`** 打开《星露谷物语》（不要直接点原版图标，否则模组不会加载）。
-2. **启动助手**：双击项目根目录的 **`launch.pyw`**，或在根目录终端运行：
-
-   ```powershell
-   python main.py
-   ```
-
-   屏幕右上角出现阿比盖尔手柄图标即启动成功。
+2. **启动助手**：双击 **`PrairieKing.exe`**，屏幕右上角会出现手柄图标。源码版也可以双击 `launch.pyw`。
 3. **打开街机并确认接管**：进入星之果实餐吧打开「草原之王的旅程」，图标下方会自动弹出询问气泡，按图操作即可：
 
    <p align="center">

@@ -8,6 +8,12 @@ import zlib
 
 
 MANIFEST_NAME = "build_manifest.json"
+BRIDGE = "PrairieKingStateBridge"
+
+
+def bridge_files(root):
+    directory = root / "build" / "bridge" / BRIDGE
+    return (directory / "manifest.json", directory / (BRIDGE + ".dll"))
 
 
 def build_inputs(root):
@@ -15,6 +21,8 @@ def build_inputs(root):
     paths.extend((root / "src" / "prairieking").rglob("*.py"))
     paths.extend((root / "scripts").glob("*.py"))
     paths.extend((root / "scripts").glob("*.ps1"))
+    paths.extend((root / "scripts").glob("*.iss"))
+    paths.extend(bridge_files(root))
     paths.extend(path for path in (root / "bridge").rglob("*")
                  if path.is_file() and path.suffix in (".cs", ".csproj", ".json"))
     paths.extend(path for path in (root / "assets").rglob("*") if path.is_file())

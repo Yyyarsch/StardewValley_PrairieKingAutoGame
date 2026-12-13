@@ -120,6 +120,7 @@ class ModelPolicy:
         self.tactic = None
         self.previous_time = None
         self.previous_run = None
+        self.reported_version = None
         self.progression = RulePolicy()
         self.description = (f"RL 模型 {self.path.parent.name} / {self.document['num_timesteps']} 步"
                             "（规则操作，模型调整战斗取舍）")
@@ -139,20 +140,23 @@ class ModelPolicy:
         return TacticalAction(int(np.argmax(values)))
 
     def validate_state(self, state):
-        if type(state.native) is not dict or state.native.get("origin") != "stardew-original":
-            raise PolicyUnavailable("模型需要状态桥 0.4.2 的完整原版状态；已暂停按键")
-        if state.native.get("game_version") != self.document["engine"]["game_version"]:
-            raise PolicyUnavailable("模型与当前游戏版本不同，已暂停按键")
+        try:
+            validate_native(state.native)
+        except (ValueError, KeyError, TypeError, OverflowError) as error:
+            raise PolicyUnavailable("状态桥模型字段缺失或不兼容") from error
+        current = state.native.get("game_version")
+        expected = self.document["engine"]["game_version"]
+        if current != expected and current != self.reported_version:
+            self.reported_version = current
+            if sys.stdout is not None:
+                print(f"[草原之王] 游戏 {current}，模型来源 {expected}，状态字段已验证")
 
     def choose(self, state):
         if state.scene is not Scene.BATTLE or state.player is None:
             self.tactic = self.previous_time = None
-            if state.scene is Scene.EXIT and state.player is not None:
-                self.validate_state(state)
             return self.progression.choose(state, command_seconds=self.period, tactic=TacticalAction.BALANCED)
         self.validate_state(state)
         try:
-            validate_native(state.native)
             decision = self.progression.plan(state, age=0.0, command_seconds=self.period)
             if not decision.rl_effective:
                 self.tactic = self.previous_time = None
@@ -161,8 +165,8 @@ class ModelPolicy:
             if self.previous_run != state.run_key or self.tactic is None or gap is None or not 0 <= gap < self.period:
                 self.tactic = self.predict(encode_observation(state, decision.context))
                 self.previous_run, self.previous_time = state.run_key, state.captured_at
-        except (ValueError, KeyError, TypeError) as error:
-            raise PolicyUnavailable("原版模型状态字段不完整或无效，已暂停按键") from error
+        except (ValueError, KeyError, TypeError, ArithmeticError, IndexError) as error:
+            raise PolicyUnavailable("模型推理失败或状态字段无效") from error
         return decision.action_for(self.tactic)
 
 
@@ -188,3 +192,11 @@ def load_policy(root=None):
     _, path = max(ranked, key=lambda item: (item[0], str(item[1])))
     policy = ModelPolicy(path)
     return policy, policy.description + "；本次启动固定此模型，更新后重新启动生效"
+
+
+def desktop_policy(root=None):
+    """Only interactive desktop startup may recover from a broken actor."""
+    try:
+        return load_policy(root)
+    except Exception as error:
+        return RulePolicy(), f"模型校验失败，已切换纯规则模式（{str(error)[:100]}）"

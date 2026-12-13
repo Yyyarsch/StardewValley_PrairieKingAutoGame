@@ -4,6 +4,7 @@ Developer setup: Python 3.12 x64 with requirements-build.txt installed.
 End users need the EXE and the installed SMAPI read-only bridge, with no Python installation.
 """
 
+import argparse
 import hashlib
 from datetime import datetime, timezone
 import json
@@ -15,8 +16,54 @@ import struct
 import sys
 import sysconfig
 import types
+import zipfile
 
-from bundle_manifest import MANIFEST_NAME, build_inputs, changed_inputs, read_manifest, source_id
+from bundle_manifest import BRIDGE, MANIFEST_NAME, bridge_files, build_inputs, changed_inputs, read_manifest, source_id
+
+
+VERSION = "1.0"
+
+
+def write_version_file(work):
+    numbers = tuple(map(int, VERSION.split(".")))
+    numbers += (0,) * (4 - len(numbers))
+    fields = {"ProductName": "Prairie King", "ProductVersion": VERSION,
+              "FileDescription": "Prairie King Desktop Assistant",
+              "FileVersion": ".".join(map(str, numbers)),
+              "InternalName": "PrairieKing", "OriginalFilename": "PrairieKing.exe"}
+    strings = ",\n".join(f"StringStruct({key!r}, {value!r})" for key, value in fields.items())
+    path = work / "windows_version.txt"
+    path.write_text(f"""VSVersionInfo(
+    ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=63, flags=0,
+                      OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
+    kids=[StringFileInfo([StringTable('040904B0', [{strings}])]),
+          VarFileInfo([VarStruct('Translation', [1033, 1200])])])
+""", encoding="utf-8")
+    return path
+
+
+def package_release(root, artifact, model_dir):
+    policy = json.loads((model_dir / "policy.json").read_text(encoding="utf-8"))
+    weights = model_dir / "policy.npz"
+    if (policy.get("format") != "prairieking.numpy_tactical_v3"
+            or (policy.get("evaluation") or {}).get("selection") != "same-seed-deathless-v1"
+            or policy.get("sha256") != hashlib.sha256(weights.read_bytes()).hexdigest()):
+        raise SystemExit("Expected a matching promoted tactical model pair.")
+    files = {artifact.name: artifact, "models/policy.npz": weights,
+             "models/policy.json": model_dir / "policy.json",
+             **{f"{BRIDGE}/{p.name}": p for p in bridge_files(root)}}
+    destination = artifact.parent / f"PrairieKing-v{VERSION}-win-x64.zip"
+    staging = root / "build" / "release" / destination.name
+    with zipfile.ZipFile(staging, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for name, source in files.items():
+            bundle.write(source, name)
+    with zipfile.ZipFile(staging) as bundle:
+        for name, source in files.items():
+            with bundle.open(name) as packed, source.open("rb") as original:
+                if hashlib.file_digest(packed, "sha256").digest() != hashlib.file_digest(original, "sha256").digest():
+                    raise SystemExit(f"Release content changed during packaging: {name}")
+    staging.replace(destination)
+    print(f"Release: {destination}")
 
 
 def tcl_tk_files():
@@ -87,6 +134,10 @@ def inspect_python_code(archive, modules, root):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", type=Path,
+                        help="Also package a release ZIP with this promoted model and the read-only bridge")
+    args = parser.parse_args()
     if os.name != "nt" or sysconfig.get_platform() != "win-amd64":
         raise SystemExit("Build this Windows x64 application on 64-bit Windows.")
     if sys.version_info[:2] != (3, 12):
@@ -110,8 +161,23 @@ def main():
     os.environ["TK_LIBRARY"] = str(tk)
     os.environ["PATH"] = str(tcl_dll.parent) + os.pathsep + os.environ.get("PATH", "")
 
+    bridge = bridge_files(root)
+    if not all(p.is_file() for p in bridge) or bridge[0].read_bytes() != (root / "bridge" / BRIDGE / "manifest.json").read_bytes():
+        raise SystemExit("Build the matching read-only bridge before packaging.")
+    extra = []
+    for path in bridge:
+        extra.extend(["--add-data", f"{path}:bridge/{BRIDGE}"])
+    runtimes = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    for name in runtimes:
+        for directory in (Path(sys.base_prefix), Path(sys.base_prefix) / "Library/bin",
+                          Path(os.environ["SystemRoot"]) / "System32"):
+            if (directory / name).is_file():
+                extra.extend(["--add-binary", f"{directory / name}:."])
+                break
+        else:
+            raise SystemExit(f"Missing x64 VC++ runtime: {name}")
     files = build_inputs(root)
-    manifest = {"schema": 1, "source_id": source_id(files), "files": files,
+    manifest = {"schema": 1, "version": VERSION, "source_id": source_id(files), "files": files,
                 "built_at_utc": datetime.now(timezone.utc).isoformat(),
                 "python": sys.version.split()[0]}
     work = root / "build"
@@ -124,6 +190,7 @@ def main():
     run([
         "--onefile", "--windowed", "--noupx", "--noconfirm", "--clean",
         "--name", "PrairieKing",
+        "--version-file", str(write_version_file(work)),
         "--distpath", str(work / "release"),
         "--paths", str(root / "src"),
         "--workpath", str(root / "build" / "pyinstaller"),
@@ -131,6 +198,7 @@ def main():
         "--icon", str(icon),
         "--add-data", f"{root / 'assets' / 'ui'}:assets/ui",
         "--add-data", f"{manifest_path}:.",
+        *extra,
         "--add-data", f"{tcl}:_tcl_data",
         "--add-data", f"{tk}:_tk_data",
         "--add-binary", f"{tcl_dll}:.",
@@ -150,10 +218,19 @@ def main():
     if "prairieking" not in modules:
         raise SystemExit("The application bundle is missing the prairieking package.")
     for name in ("floating_panel", "desktop_session", "windows", "controller",
-                 "bridge", "state", "policy", "ballistics", "navigation", "safety"):
+                 "bridge", "state", "policy", "ballistics", "navigation", "safety",
+                 "model_policy", "real_observation", "setup_check", "setup_window"):
         if f"prairieking.{name}" not in modules:
             raise SystemExit(f"The application bundle is missing prairieking.{name}.")
     inspect_python_code(archive, pyz_archive, root)
+    for path in bridge:
+        key = f"bridge/{BRIDGE}/{path.name}"
+        if key not in entries or hashlib.sha256(archive.extract(entries[key])).hexdigest() != files[path.relative_to(root).as_posix()]:
+            raise SystemExit(f"Missing or mismatched bundled bridge: {key}")
+    names = {key.lower(): value for key, value in entries.items()}
+    for name in runtimes:
+        if name not in names or not archive.extract(names[name]).startswith(b"MZ"):
+            raise SystemExit(f"Missing VC++ runtime in EXE: {name}")
     for resource in (root / "assets" / "ui").rglob("*"):
         if resource.is_file():
             name = resource.relative_to(root).as_posix()
@@ -175,7 +252,9 @@ def main():
     print(f"Built: {artifact}")
     print(f"Size: {artifact.stat().st_size / (1024 * 1024):.1f} MiB")
     print(f"SHA256: {digest}")
-    print("The application was not launched. Distribute this EXE by itself.")
+    if args.model_dir:
+        package_release(root, artifact, args.model_dir)
+    print("The application was not launched. The game requires SMAPI and the read-only bridge.")
 
 
 if __name__ == "__main__":

@@ -152,14 +152,14 @@ class NativeOverlay:
 
 
 class FloatingPanel:
-    """Abigail's controller, a pixel speech bubble, and Cancel/Exit on right click."""
+    """Floating controller with a confirmation bubble and context menu."""
 
     def __init__(self, root, session):
         self.root, self.session = root, session
         scale = max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72))
         self.dp = lambda value: round(value * scale)
         self.size = self.dp(200)
-        self.closing = self.dragging = False
+        self.closing = self.dragging = self.checking = False
         self.pressed = self.hovered = False
         self.drag_origin = None
         self.ignore_pointer_until = 0.0
@@ -350,9 +350,14 @@ class FloatingPanel:
             self.session.command("request")
 
     def open_context_menu(self, event):
-        if time.monotonic() < self.ignore_pointer_until or self.drag_origin is not None:
+        if self.closing or self.checking or time.monotonic() < self.ignore_pointer_until or self.drag_origin is not None:
             return
         self.ignore_pointer_until = time.monotonic() + .2
+        if self.surface_kind == "menu":
+            self.hide_surface()
+            return
+        if self.surface_kind == "offer":
+            self.last_offer = 0  # Restore a pending yes/no prompt after dismissing the menu.
         self.show_surface("menu")
 
     def button(self, parent, text, command):
@@ -499,7 +504,7 @@ class FloatingPanel:
         self.surface_generation += 1
         self.surface_action_done = False
         self.session.set_interaction(True)
-        if kind != "offer":
+        if kind == "error":
             self.root.withdraw()
         if self.surface:
             self.surface.destroy()
@@ -511,10 +516,10 @@ class FloatingPanel:
         window.resizable(False, False)
         window.attributes("-topmost", True)
         window.configure(bg=BG)
-        window.protocol("WM_DELETE_WINDOW", self.cancel)
+        window.protocol("WM_DELETE_WINDOW", self.hide_surface if kind == "menu" else self.cancel)
         left, top, right, bottom = work_area(self.root)
         margin = self.dp(12)
-        width = min(self.dp(125 if kind == "menu" else 300), right - left - 2 * margin)
+        width = min(self.dp(200 if kind == "menu" else 300), right - left - 2 * margin)
         x = max(left + margin, min(anchor_x - width // 2, right - width - margin))
         above = False
         if kind == "offer":
@@ -530,7 +535,10 @@ class FloatingPanel:
             body = tk.Frame(window, bg=BG, highlightthickness=1, highlightbackground=INK)
             body.pack(fill="both", expand=True)
         if kind == "menu":
-            self.button(body, "取消", self.cancel).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
+            tk.Label(body, text=self.session.view().mode, bg=BG, fg=INK, wraplength=self.dp(175)).pack(pady=5)
+            self.button(body, "环境检查", self.check_environment).pack(fill="x", padx=self.dp(5))
+            self.button(body, "返回手柄", self.hide_surface).pack(fill="x", padx=self.dp(5), pady=2)
+            self.button(body, "取消接管", self.cancel).pack(fill="x", padx=self.dp(5), pady=(self.dp(5), self.dp(3)))
             self.button(body, "退出", self.close).pack(fill="x", padx=self.dp(5), pady=(0, self.dp(5)))
         elif kind == "error":
             text = ("观察已停止。\n" + (self.session.view().error or "未知异常").splitlines()[0][:180]
@@ -543,15 +551,31 @@ class FloatingPanel:
                 row.grid_columnconfigure(column, weight=1, uniform="decisions")
             self.button(row, "退出", self.close).grid(row=0, column=0, columnspan=2, sticky="ew")
         window.update_idletasks()
-        if kind != "offer":
+        if kind == "menu":
+            height = window.winfo_reqheight()
+            desired_y = self.root.winfo_y() + self.size + self.dp(4)
+            if desired_y + height > bottom - margin:
+                desired_y = self.root.winfo_y() - height - self.dp(4)
+        elif kind != "offer":
             height = window.winfo_reqheight()
             desired_y = anchor_y - height // 2
         y = max(top + margin, min(desired_y, bottom - height - margin))
         window.geometry(f"{width}x{height}+{x}+{y}")
         window.update_idletasks()
-        self.surface_native = NativeOverlay(window, taskbar=False)
+        self.surface_native = NativeOverlay(window, taskbar=(kind == "error"))
         window.deiconify()
         self.ignore_pointer_until = time.monotonic() + .2
+
+    def check_environment(self):
+        from .setup_window import SetupWindow, inspect_setup
+        self.checking = True
+        self.surface.withdraw()
+        try:
+            info = self.session.model_info()
+            SetupWindow(self.root, *inspect_setup(info), info)
+        finally:
+            self.checking = False
+            self.hide_surface()
 
     def hide_surface(self, release=True):
         self.surface_generation += 1
@@ -561,7 +585,7 @@ class FloatingPanel:
             self.surface.destroy()
             self.surface = self.surface_native = None
         self.surface_kind = None
-        if not self.closing:
+        if not self.closing and not self.root.winfo_ismapped():
             self.root.deiconify()
         if release:
             self.session.set_interaction(False)
@@ -578,13 +602,16 @@ class FloatingPanel:
 
     def keep_topmost(self):
         if not self.closing:
-            if self.surface is not None:
-                self.surface_native.refresh()
             if self.root.winfo_ismapped():
                 self.native.refresh()
+            if self.surface is not None:
+                self.surface_native.refresh()
             self.root.after(500, self.keep_topmost)
 
     def poll(self):
+        if self.checking:
+            self.root.after(100, self.poll)
+            return
         if self.closing:
             if self.session.finished.is_set():
                 self.root.destroy()
@@ -616,11 +643,18 @@ class FloatingPanel:
 
 def run_panel():
     from .windows import WindowsDesktop
+    from .setup_window import SetupWindow, inspect_setup
+    from .model_policy import desktop_policy
 
     WindowsDesktop().set_dpi_awareness()
     root = tk.Tk()
-    session = DesktopSession()
+    root.withdraw()
+    session = DesktopSession(desktop_policy())
     try:
+        info = session.model_info()
+        game, results = inspect_setup(info)
+        if any(r.status == "error" for r in results) and not SetupWindow(root, game, results, info).enter:
+            return 0
         FloatingPanel(root, session)
         root.after(50, session.start)
         root.mainloop()
