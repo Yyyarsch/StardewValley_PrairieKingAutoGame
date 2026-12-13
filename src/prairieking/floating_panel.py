@@ -350,7 +350,7 @@ class FloatingPanel:
             self.session.command("request")
 
     def open_context_menu(self, event):
-        if self.closing or self.checking or time.monotonic() < self.ignore_pointer_until or self.drag_origin is not None:
+        if self.closing or time.monotonic() < self.ignore_pointer_until or self.drag_origin is not None:
             return
         self.ignore_pointer_until = time.monotonic() + .2
         if self.surface_kind == "menu":
