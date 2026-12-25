@@ -659,7 +659,11 @@ class RulePolicy:
         vulnerable = can_use and native["scalars"][10] <= 0
         imminent = bullet_ttc <= .14 or enemy_ttc <= .20 and distance <= player.box.radius * 2.5
         survival_item = vulnerable and held in (2, 3, 4, 7, 9, 10)
-        auto_use = auto_use or survival_item and imminent
+        combat_buff = bool(state.enemies) and (
+            can_use and held in (2, 3, 5, 6, 7)
+            or vulnerable and (held == 10 or held == 4 and len(state.enemies) >= 3)
+        )
+        auto_use = auto_use or combat_buff or survival_item and imminent
         confined = (survival_item and not imminent and sum(c > 0 for c in context.clearance) <= 2
                     and (bullet_ttc <= .22 or sum(math.dist(position, e.box.center) <= 120 for e in state.enemies) >= 3))
         short_move = routing or escaping or takeover
@@ -713,7 +717,7 @@ class RulePolicy:
                 actions.append(action_for(selected_move, use_item))
         baseline = actions[0]
         emergency = vulnerable and held in (4, 9) and (distance < 2 * player.box.radius or bullet_ttc <= .22)
-        if emergency or (can_use and state.enemies and held != 9 and (held != 4 or len(state.enemies) >= 3)):
+        if emergency:
             baseline = replace(baseline, use_item=True)
         return TacticalDecision(tuple(actions), context, baseline)
 

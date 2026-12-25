@@ -687,10 +687,10 @@ def run_training(args, config, output, parser):
             else:
                 with torch.no_grad():
                     bias = model.policy.action_net.bias
-                    bias[TacticalAction.BALANCED] = 2.5
+                    bias[TacticalAction.BALANCED] = 0.6
                     for tactic in TacticalAction:
                         if tactic.use_now:
-                            bias[tactic] = -1.5
+                            bias[tactic] = -0.3
         training_logger = configure(str(output), format_strings=[])
         model.set_logger(training_logger)
         callback = Progress()

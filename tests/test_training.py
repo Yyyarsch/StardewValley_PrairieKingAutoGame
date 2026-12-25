@@ -477,7 +477,7 @@ class TrainingFlowTests(unittest.TestCase):
             else:
                 self.assertEqual(ppo.call_args.kwargs["n_steps"], 2048)
                 self.assertEqual(ppo.call_args.kwargs["gae_lambda"], .95)
-                self.assertEqual(model.policy.action_net.bias, [2.5, 0, 0, 0] + [-1.5] * 4)
+                self.assertEqual(model.policy.action_net.bias, [0.6, 0, 0, 0] + [-0.3] * 4)
             self.assertIs(save.call_args.kwargs["normalization"], normalization)
             if mode == "interrupt":
                 self.assertEqual(saved_steps, [2048])
@@ -1119,7 +1119,7 @@ class TacticalPolicyTests(unittest.TestCase):
         self.assertIs(decision.action_for(TacticalAction.PRIORITY_LOOT).move, Direction.DOWN)
         self.assertIs(decision.action_for(TacticalAction.KITE_CENTER).move, Direction.DOWN_RIGHT)
 
-    def test_desktop_rule_baseline_uses_combat_buffs_while_tactical_hold_saves_them(self):
+    def test_tactical_modes_share_baseline_combat_buffs_while_saving_sheriff_badge(self):
         for kind in (2, 3, 5, 6, 7, 10):
             with self.subTest(kind=kind):
                 raw = rule_packet()
@@ -1127,12 +1127,20 @@ class TacticalPolicyTests(unittest.TestCase):
                 controller = RuleController()
                 state = controller.state(raw)
                 self.assertTrue(controller.policy.choose(state, age=0).use_item)
-                self.assertFalse(controller.plan(state).action_for(TacticalAction.BALANCED).use_item)
+                self.assertTrue(controller.plan(state).action_for(TacticalAction.BALANCED).use_item)
                 raw["effects"][kind] = 100
                 self.assertFalse(self.plan(raw).action_for(None).use_item)
+                self.assertFalse(self.plan(raw).action_for(TacticalAction.BALANCED).use_item)
                 raw["effects"][kind] = 0
                 raw["enemies"] = []
                 self.assertFalse(self.plan(raw).action_for(None).use_item)
+                self.assertFalse(self.plan(raw).action_for(TacticalAction.BALANCED).use_item)
+        raw = rule_packet()
+        raw["held_item"] = 9
+        decision = self.plan(raw)
+        self.assertFalse(decision.action_for(None).use_item)
+        self.assertFalse(decision.action_for(TacticalAction.BALANCED).use_item)
+        self.assertTrue(decision.action_for(TacticalAction.BALANCED_USE_NOW).use_item)
 
     def test_boss_item_retention_release_and_animation_lock(self):
         raw = rule_packet()
