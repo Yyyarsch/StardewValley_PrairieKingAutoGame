@@ -22,12 +22,13 @@ EVENT_KEYS = frozenset({
     "missed_coin_value", "missed_items", "kill_latency_sum", "seconds", "victory", "game_over", "pre_final_boss",
 })
 OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus",
-                 "stage_deathless_bonus", "stage_loot_bonus", "stage_speed_bonus", "clear_polish_bonus")
+                 "stage_deathless_bonus", "stage_loot_bonus", "stage_speed_bonus", "stage_dps_bonus", "clear_polish_bonus")
 
 class RuleController:
     """Adapt actual native fields to the same rules used by the desktop."""
 
-    def __init__(self, command_seconds=.05, *, params=None):
+    def __init__(self, command_seconds=.05, *, params=None, dps_aim=False):
+        self.dps_aim = dps_aim
         self.params = params
         self.command_seconds = command_seconds
         self.reset()
@@ -35,6 +36,7 @@ class RuleController:
     def reset(self):
         self.policy = RulePolicy(params=self.params)
         self.previous = None
+        self.last_aim_target_id = None
         self.last_reason = "waiting for original state"
 
     def state(self, raw):
@@ -118,8 +120,10 @@ class RuleController:
         return self.policy.plan(state, age=0.0, command_seconds=self.command_seconds)
 
     def choose(self, decision, tactic=TacticalAction.BALANCED):
-        action = decision.action_for(tactic)
+        action = (self.policy.tactical_action(self.previous, decision, tactic, command_seconds=self.command_seconds)
+                  if self.dps_aim else decision.action_for(tactic))
         self.last_reason = action.reason
+        self.last_aim_target_id = action.aim_target_id
         return [DIRECTIONS.index(action.move), DIRECTIONS.index(action.aim), int(action.use_item)]
 
 
@@ -178,7 +182,7 @@ def validate_events(events):
 
 
 def input_receipt(packet, action, ticks):
-    """Validate original-engine readback; these counters do not affect reward."""
+    """Validate original-engine readback before using observed shots in stage scoring."""
     receipt = packet.get("input")
     if type(receipt) is not dict or receipt.get("action") != [int(v) for v in action]:
         raise ValueError("Original action receipt is missing or belongs to another action")
@@ -300,7 +304,8 @@ class OriginalGameEnv(gym.Env):
         self.navigation_stalled = False
         self.progress = None
         self.levels = set()
-        self.progression = RuleController(settings["action_repeat"] / 60, params=rule_params)
+        self.progression = RuleController(settings["action_repeat"] / 60, params=rule_params,
+                                          dps_aim=not baseline and weights.get("stage_dps_bonus", 0) > 0)
         self.action_space = spaces.Discrete(len(TacticalAction))
         self.observation_space = spaces.Box(-1, 1, shape=(OBSERVATION_SIZE,), dtype=np.float32)
 
@@ -383,12 +388,18 @@ class OriginalGameEnv(gym.Env):
             f"exit={self.raw['guidance'].get('exit')}")
 
     def _reset_stage(self):
+        self.stage_damage = self.stage_shots_observed = 0
+        self.stage_combat_seconds = 0.0
         self.stage_life_lost = self.stage_items_picked = self.stage_missed_items = 0
         self.stage_seconds = 0.0
 
-    def _account(self, before, events):
+    def _account(self, before, events, receipt):
         if getattr(self, "stage_seconds", None) is None:
             self._reset_stage()
+        if before["guidance"]["phase"] == "battle":
+            self.stage_damage += events["damage_dealt"]
+            self.stage_shots_observed += receipt["shots_observed"]
+            self.stage_combat_seconds += events["seconds"]
         self.stage_life_lost += events["life_lost"]
         self.stage_items_picked += events["items_picked"]
         self.stage_missed_items += events["missed_items"]
@@ -407,6 +418,10 @@ class OriginalGameEnv(gym.Env):
                     terms["stage_loot_bonus"] = self.weights["stage_loot_bonus"] * self.stage_items_picked / drops
                 if "stage_speed_bonus" in terms:
                     terms["stage_speed_bonus"] = self.weights["stage_speed_bonus"] * max(0, 1 - self.stage_seconds / 90)
+                if "stage_dps_bonus" in terms:
+                    efficiency = min(1, self.stage_damage / self.stage_shots_observed) if self.stage_shots_observed else 0
+                    rate = min(1, self.stage_damage / (8 * max(1, self.stage_combat_seconds)))
+                    terms["stage_dps_bonus"] = self.weights["stage_dps_bonus"] * (.6 * efficiency + .4 * rate)
             self._reset_stage()
         if events["pre_final_boss"] or events["victory"]:
             if totals["life_lost"] == 0:
@@ -421,7 +436,7 @@ class OriginalGameEnv(gym.Env):
         return terms
 
     def _reset_combat_stats(self):
-        self.combat_stats = Counter()
+        self.combat_stats = Counter(dps_aim_changes=0, dps_shots_observed=0)
         self.last_firing_target = None
 
     def _record_combat(self, before, decision, events, receipt):
@@ -440,6 +455,11 @@ class OriginalGameEnv(gym.Env):
             stats["grave_kills"] += events["kills"]
             stats["grave_latency"] += events["kill_latency_sum"]
         target = decision.context.firing_target_id if receipt["action"][1] else None
+        if (self.progression.last_aim_target_id is not None and receipt["action"][1]
+                and receipt["input_ticks"] and receipt["aim_ticks"]):
+            target = self.progression.last_aim_target_id
+            stats["dps_aim_changes"] += 1
+            stats["dps_shots_observed"] += receipt["shots_observed"]
         if target is not None and self.last_firing_target is not None:
             stats["target_pairs"] += 1
             stats["target_switches"] += int(target != self.last_firing_target)
@@ -490,7 +510,7 @@ class OriginalGameEnv(gym.Env):
         if events["life_lost"]:
             self._record_loss(before, before_state, before_decision, rule_reason, int(events["life_lost"]))
         self.progress.observe(before, self.raw, events)
-        return packet, receipt, self._account(before, events)
+        return packet, receipt, self._account(before, events, receipt)
 
     def _advance_rules(self, packet, credit=None, starting_wave=None):
         """Park only at a live frame where the policy can change native input."""

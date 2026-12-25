@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, deque
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,10 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prairieking.state import RULE_PARAM_BOUNDS, RuleParams
-from prairieking_training.evaluate import EVALUATION_SEED, _aggregate_reports, evaluate_reports, promotion_reason
+from prairieking_training.evaluate import (EVALUATION_SEED, _aggregate_reports, _seeds, compare_reports, evaluate_reports,
+                                           promotion_reason, survival_regressions)
 from prairieking_training.memory import MemoryGuard
-from prairieking_training.train import PROJECT, load_config, probe_engines
+from prairieking_training.train import PROJECT, load_config, probe_engines, reward_contract
 
 
 def _replace(path, lines):
@@ -44,23 +46,51 @@ def mutate(params, sigma, rng):
 
 
 def passes_screen(old, new):
-    if new["stall_rate"] > old["stall_rate"]:
+    if new["stall_rate"] > old["stall_rate"] or survival_regressions(old, new):
         return False
     if new["pre_final_boss_rate"] != old["pre_final_boss_rate"]:
         return new["pre_final_boss_rate"] > old["pre_final_boss_rate"]
-    return (new["deathless_pre_final_boss_rate"] >= old["deathless_pre_final_boss_rate"]
-            and new["mean_stages_reached"] >= old["mean_stages_reached"]
-            and new["mean_lives_lost"] <= old["mean_lives_lost"])
+    return new["mean_stages_reached"] >= old["mean_stages_reached"]
 
 
-def tune(config, output, *, iterations, episodes, screen, seed, guard):
+def _contract(config, seeds):
+    return {"engine": config["engine"], "seeds": seeds, "rewards": reward_contract(config),
+            "action_repeat": config["environment"]["action_repeat"], "gamma": config["gamma"]}
+
+
+def replay(config, source, output, *, guard):
+    """Re-run the recorded rules and seeds without resuming or modifying the search."""
+    saved = json.loads(source.read_text(encoding="utf-8"))
+    seeds = _seeds(None, None, saved["seeds"])
+    contract = _contract(config, seeds)
+    if any(saved[key] != value for key, value in contract.items()):
+        raise ValueError("Replay requires the saved game, rewards, action repeat and gamma")
+    params = RuleParams.from_dict(saved["params"])
+    previous = saved["seed_reports"]
+    reference = _aggregate_reports(previous, seeds)
+    output.mkdir(parents=True, exist_ok=True)
+    reports = evaluate_reports(None, config, seeds, guard=guard, parallel=True, rule_params=params)
+    metrics = _aggregate_reports(reports, seeds)
+    pairs = [{"seed": seed, "previous_goal": old["pre_final_boss"], "goal": new["pre_final_boss"],
+              "previous_lost": old["life_lost"], "lost": new["life_lost"]}
+             for seed, old, new in zip(seeds, previous, reports, strict=True)]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = output / f"rule_replay_{stamp}.json"
+    _replace(path, [{**contract, "params": params.to_dict(), "reference": reference, "metrics": metrics,
+                     "comparison": compare_reports(reference, metrics), "pairs": pairs, "seed_reports": reports}])
+    for key in ("pre_final_boss_rate", "deathless_pre_final_boss_rate", "mean_lives_lost", "stall_rate"):
+        print(f"[Replay] {key} {reference[key]:.3f} -> {metrics[key]:.3f}")
+    print(f"[Replay] {path}", flush=True)
+    return path
+
+
+def tune(config, output, *, guard, iterations=30, episodes=10, screen=5, seed=42):
     if not 1 <= screen <= episodes <= 100 or iterations < 0:
         raise ValueError("Require 1 <= screen <= episodes <= 100 and iterations >= 0")
     output.mkdir(parents=True, exist_ok=True)
     best, log = output / "best_rule_params.json", output / "history.jsonl"
     seeds = list(range(EVALUATION_SEED, EVALUATION_SEED + episodes))
-    contract = {"engine": config["engine"], "seeds": seeds, "rewards": config["rewards"],
-                "action_repeat": config["environment"]["action_repeat"], "gamma": config["gamma"]}
+    contract = _contract(config, seeds)
     history = deque(maxlen=200)
 
     def run(params, subset):
@@ -142,19 +172,26 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="stage1_clear")
     parser.add_argument("--output", type=Path, default=Path("build/rl/rule_tuning"))
-    parser.add_argument("--iterations", type=int, default=30)
-    parser.add_argument("--episodes", type=int, default=10)
-    parser.add_argument("--screen", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--replay", type=Path, metavar="BEST_JSON",
+                        help="Fresh evaluation of saved rule parameters on their original seeds, without tuning")
+    search_keys = ("iterations", "episodes", "screen", "seed")
+    for key in search_keys:
+        parser.add_argument("--" + key, type=int)
     args = parser.parse_args(argv)
+    search = {key: value for key in search_keys if (value := getattr(args, key)) is not None}
+    if args.replay and search:
+        parser.error("--replay uses the saved seeds and cannot be combined with search options")
     try:
         config, _ = load_config(args.config)
         guard = MemoryGuard(config)
         guard.check(force=True)
         engine = probe_engines(config)[0]
         config["engine"] = {key: engine[key] for key in ("game_version", "game_sha256")}
-        tune(config, (PROJECT / args.output).resolve(), iterations=args.iterations, episodes=args.episodes,
-             screen=args.screen, seed=args.seed, guard=guard)
+        output = (PROJECT / args.output).resolve()
+        if args.replay:
+            replay(config, PROJECT / args.replay, output, guard=guard)
+        else:
+            tune(config, output, guard=guard, **search)
     except KeyboardInterrupt:
         print("[Tune stopped] Interrupted. Keeping the last committed champion.", file=sys.stderr)
         return 0

@@ -52,6 +52,65 @@ class ShootingTests(unittest.TestCase):
                          obstacles=(wall,), shot_obstacles=(wall,), tile_size=48,
                          combat=Combat(108, 348, 0, .3, 1, 180, 120, patterns))
 
+    def test_aggressive_same_ray_bonus_is_capped_and_cannot_cross_a_wall(self):
+        enemies = tuple(Track(i, "enemy", Box(40 * i, 0, 12, 12), 1) for i in range(1, 5))
+        arena = replace(self.state(enemies[0]), enemies=enemies)
+        usual = solutions(arena)[0]
+        self.assertAlmostEqual(solutions(arena, aggressive=True)[0].utility - usual.utility, 4)
+        wall = replace(arena, shot_obstacles=(Box(65, -2, 4, 16),))
+        self.assertAlmostEqual(solutions(wall, aggressive=True)[0].utility, usual.utility)
+
+    def test_spread_cannot_borrow_another_pellets_alignment_for_a_line_bonus(self):
+        first = Track(1, "enemy", Box(40, 0, 12, 12), 1)
+        second = Track(2, "enemy", Box(80, 20, 12, 12), 1)
+        base = self.state(first)
+        pattern = ((Direction.RIGHT, ((0, 0, 100, 0), (0, 10, 100, 0))),)
+        arena = replace(base, enemies=(first, second), combat=replace(base.combat, shot_patterns=pattern))
+        self.assertEqual(solutions(arena, aggressive=True)[0], solutions(arena)[0])
+
+    def test_only_attack_modes_can_take_the_alternative_and_danger_disables_it(self):
+        base = self.blocked_state()
+        right = Track(1, "enemy", Box(246, 342, 48, 48), 1)
+        down = Track(2, "enemy", Box(102, 486, 48, 48), 1)
+        behind = Track(3, "enemy", Box(102, 558, 48, 48), 1)
+        arena = replace(base, enemies=(right, down, behind), obstacles=(), shot_obstacles=())
+        policy = RulePolicy()
+        standard = policy.plan(arena, age=0)
+        original_lock = policy.target_id, policy.keep_until
+        # Keep one movement choice distinct, independent of incidental movement score ties.
+        actions = list(standard.actions)
+        actions[TacticalAction.KITE_CENTER] = replace(actions[TacticalAction.KITE_CENTER], move=Direction.UP)
+        for tactic in (TacticalAction.AGGRESSIVE_AIM, TacticalAction.AGGRESSIVE_AIM_USE_NOW):
+            actions[tactic] = replace(actions[tactic], move=Direction.RIGHT, use_item=tactic.use_now)
+        decision = replace(standard, actions=tuple(actions))
+        attack = TacticalAction.AGGRESSIVE_AIM
+        for tactic in TacticalAction:
+            expected = decision.action_for(tactic)
+            if tactic.movement_mode is attack:
+                self.assertIs(expected.aim, Direction.RIGHT)
+                expected = replace(expected, aim=Direction.DOWN, aim_target_id=2)
+            self.assertEqual(policy.tactical_action(arena, decision, tactic, command_seconds=.05), expected)
+        self.assertEqual((policy.target_id, policy.keep_until), original_lock)
+
+        # The slower enemy only reaches us if we move towards it, after the command ends.
+        incoming = replace(right, vx=-360)
+        crossing = replace(right, vx=-315)
+        bullet = Track(4, "bullet", Box(200, 356, 8, 8), 1, vx=-300)
+        cooling = replace(arena, combat=replace(arena.combat, shot_wait=.051))
+        trapped = replace(decision, context=replace(decision.context, clearance=(1,) + (-1,) * 7))
+        fixed = replace(decision, actions=(decision.action_for(attack),) * 8)
+        with patch("prairieking.policy.solutions") as rescore:
+            for state, plan in ((replace(arena, enemies=(incoming, down, behind)), decision),
+                                (replace(arena, enemies=(crossing, down, behind)), decision),
+                                (replace(arena, bullets=(bullet,)), decision),
+                                (cooling, decision), (arena, trapped), (arena, fixed)):
+                self.assertEqual(policy.tactical_action(state, plan, attack, command_seconds=.05),
+                                 plan.action_for(attack))
+            boundary = replace(arena, enemies=(replace(right, vx=-275), down, behind))
+            self.assertEqual(policy.tactical_action(boundary, decision, attack, command_seconds=.1),
+                             decision.action_for(attack))  # Contact on tick 21.
+            rescore.assert_not_called()
+
     def test_closing_heavy_enemy_outscores_distant_one_hit_target(self):
         base = self.blocked_state()
         close = Track(2, "enemy", Box(156, 336, 48, 48), 1, vx=-120, health=4)

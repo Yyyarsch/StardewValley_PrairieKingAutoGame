@@ -60,6 +60,7 @@ def export_actor(model, output, bundle, normalization):
             np.savez_compressed(stream, **arrays)
         env = bundle["config"]["environment"]
         document = {"schema": 3, "format": POLICY_FORMAT, "observation": metadata(), "clip_obs": normalizer.clip_obs,
+            "dps_aim": bundle["config"]["rewards"].get("stage_dps_bonus", 0) > 0,
             "layers": sizes, "num_timesteps": bundle["num_timesteps"], "action_repeat": env["action_repeat"],
             "max_steps": env["max_steps"], "exported_at": datetime.now(timezone.utc).isoformat(),
             "sha256": hashlib.sha256(pending.read_bytes()).hexdigest(), "source_sha256": bundle["sha256"],

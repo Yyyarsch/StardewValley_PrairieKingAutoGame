@@ -114,6 +114,36 @@ class RuleTuningTests(unittest.TestCase):
                 tuning._replace(best, [{}])
             self.assertEqual(best.read_bytes(), original)
 
+    def test_replay_runs_the_saved_seeds_and_exact_params_without_reusing_or_replacing_results(self):
+        from prairieking.state import RuleParams
+        from prairieking_training import tune_rules as tuning
+
+        config, _ = load_config("stage1_clear")
+        config["engine"] = {"game_version": "fixture"}
+        params = RuleParams(crowd_radius=223.49323028810906)
+        seeds = [1002, 1001]
+        rewards = config["rewards"].copy()
+        del rewards["stage_dps_bonus"]
+        saved = {"engine": config["engine"], "seeds": seeds, "rewards": rewards, "gamma": config["gamma"],
+                 "action_repeat": config["environment"]["action_repeat"], "params": params.to_dict(),
+                 "seed_reports": [self.report(True), self.report(True, 1)]}
+        with TemporaryDirectory() as tmp, patch.object(tuning, "evaluate_reports") as run:
+            output = Path(tmp)
+            best = output / "best_rule_params.json"
+            best.write_text(json.dumps(saved), encoding="utf-8")
+            original = best.read_bytes()
+            run.return_value = [self.report(False, 4), self.report(True)]
+            report = tuning.replay(config, best, output, guard=None)
+            run.assert_called_once_with(None, config, seeds, guard=None, parallel=True, rule_params=params)
+            self.assertEqual(best.read_bytes(), original)
+            self.assertFalse((output / "history.jsonl").exists())
+            result = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(result["comparison"]["pre_final_boss_rate_delta"], -.5)
+            self.assertEqual([(row["seed"], row["lost"]) for row in result["pairs"]], [(1002, 4), (1001, 0)])
+            with self.assertRaises(ValueError):
+                tuning.replay({**config, "engine": {}}, best, output, guard=None)
+            self.assertEqual(run.call_count, 1)
+
 
 class StartupTests(unittest.TestCase):
     def test_default_uses_tactics_and_a_separate_output(self):
@@ -161,7 +191,9 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(config, {**base, "output": "build/rl/" + directory, "n_envs": 2,
                                           "environment": {**base["environment"], "ports": [17400, 17401]},
                                           "learning_rate": lr, "learning_rate_end": end, "ent_coef": entropy,
-                                          "rewards": zero | dict(zip(reward_keys, rewards))})
+                                          "rewards": zero | dict(zip(reward_keys, rewards)) | {
+                                              "stage_dps_bonus": {"stage1_clear": 0, "stage2_deathless": .15,
+                                                                  "stage3_polish": .6}[name]}})
 
     def test_stage_one_auto_stays_in_v2_and_stage_two_references_it(self):
         from prairieking_training import train
@@ -560,6 +592,8 @@ class CheckpointRecoveryTests(unittest.TestCase):
         cases = (
             ("stage1_clear", "stage2_deathless", {"pre_final_boss_rate": .8, "deathless_pre_final_boss_rate": .9},
              ["pre_final_boss_rate"]),
+            ("stage1_clear", "stage2_deathless", {"pre_final_boss_rate": 1.0, "mean_lives_lost": 1.1},
+             ["mean_lives_lost"]),
             ("stage2_deathless", "stage3_polish", {"pre_final_boss_rate": 1.0, "deathless_pre_final_boss_rate": .7},
              ["deathless_pre_final_boss_rate"]),
             ("stage2_deathless", "stage3_polish", {"item_pickup_rate": .6}, []),
@@ -719,9 +753,9 @@ class CheckpointRecoveryTests(unittest.TestCase):
         for changes, reason in cases:
             with self.subTest(changes=changes):
                 self.assertEqual(promotion_reason(reference, {**reference, **changes}), reason)
-        self.assertEqual(promotion_reason({**reference, "pre_final_boss_rate": 0.8, "deathless_pre_final_boss_rate": 0.5},
-                                          {**reference, "pre_final_boss_rate": 0.9, "deathless_pre_final_boss_rate": 0.0}),
-                         "pre_final_boss_rate")
+        old = {**reference, "pre_final_boss_rate": .8, "deathless_pre_final_boss_rate": .5}
+        for regression in ({"deathless_pre_final_boss_rate": .4}, {"mean_lives_lost": 2.1}):
+            self.assertIsNone(promotion_reason(old, {**old, "pre_final_boss_rate": .9, **regression}))
 
     def test_evaluation_publishes_only_a_winner_against_the_rule_baseline(self):
         from prairieking_training import evaluate as evaluation
@@ -979,6 +1013,19 @@ def native_action(controller, packet, tactic=TacticalAction.BALANCED):
 
 
 class RuleControllerTests(unittest.TestCase):
+    def test_only_positive_bonus_ppo_environments_enable_tactical_aim(self):
+        from prairieking_training.env import OriginalGameEnv
+
+        with patch("prairieking_training.env.OriginalConnection"):
+            for profile in ("real_game", "stage1_clear", "stage2_deathless", "stage3_polish"):
+                config, _ = load_config(profile)
+                for baseline in (True, False):
+                    with self.subTest(profile=profile, baseline=baseline):
+                        env = OriginalGameEnv(config["environment"], config["rewards"], baseline=baseline)
+                        self.assertEqual(env.progression.dps_aim,
+                                         not baseline and profile in ("stage2_deathless", "stage3_polish"))
+                        env.close()
+
     def test_native_type_six_units_are_all_attack_targets(self):
         packet = rule_packet()
         packet["enemies"] = [dict(packet["enemies"][0], id=i, kind=6, health=1) for i in range(3)]
@@ -994,6 +1041,7 @@ class RuleControllerTests(unittest.TestCase):
         command, state = native_action(teacher, rule_packet(), TacticalAction.AGGRESSIVE_AIM_USE_NOW)
         self.assertEqual(command, [1, 4, 1])
         teacher.policy.plan.assert_called_once_with(state, age=0.0, command_seconds=.05)
+        teacher.policy.tactical_action.assert_not_called()
         self.assertEqual(state.captured_at, 1.0)
         self.assertEqual(state.scene, Scene.BATTLE)
         self.assertEqual(state.obstacles[0].x, 0)
@@ -1587,6 +1635,22 @@ class OriginalTransitionTests(unittest.TestCase):
         self.assertEqual(stats["target_switch_rate"], .5)
         self.assertIsNone(_combat_metrics([{}])["damage_per_shot"])
 
+    def test_dps_counts_only_changed_commands_and_their_observed_projectiles(self):
+        from prairieking_training.evaluate import _combat_metrics
+
+        env = self.environment([])
+        env.progression.dps_aim = True
+        changed = Action(aim=Direction.LEFT, aim_target_id=42)
+        events = dict(seconds=.05, damage_dealt=0, kills=0, kill_latency_sum=0)
+        with patch.object(env.progression.policy, "tactical_action", side_effect=[changed, changed, Action(aim=Direction.UP)]):
+            for shots, ticks in ((3, 3), (0, 0), (7, 3)):
+                command = env.progression.choose(env.decision, TacticalAction.AGGRESSIVE_AIM)
+                env._record_combat(env.raw, env.decision, events,
+                                   dict(action=command, shots_observed=shots, input_ticks=ticks, aim_ticks=ticks))
+        stats = _combat_metrics([{"combat_stats": env.combat_stats}])
+        self.assertEqual((stats["dps_aim_changes"], stats["dps_shots_observed"]), (1, 3))
+        self.assertIsNone(_combat_metrics([{"combat_stats": {}}])["dps_aim_changes"])
+
     def test_room_time_penalty_increases_caps_and_resets_by_level(self):
         env = self.environment([])
         raw = rule_packet()
@@ -1961,6 +2025,20 @@ class OriginalTransitionTests(unittest.TestCase):
         _, _, _, _, clean_clear = stage_env.step(TacticalAction.BALANCED)
         self.assertEqual(injured_clear["reward_terms"]["stage_deathless_bonus"], 0.0)
         self.assertEqual(clean_clear["reward_terms"]["stage_deathless_bonus"], 6.0)
+
+    def test_delayed_dps_is_credited_once_and_only_for_clean_battle(self):
+        hit = self.reply(1, "exit", [0, 0, 0], damage_dealt=4, seconds=2)
+        hit["input"]["shots_observed"] = 8
+        env = self.environment([hit,
+            self.reply(2, "battle", [2, 0, 0], stage_cleared=1, damage_dealt=50, seconds=30),
+            self.reply(3, "battle", [0, 0, 0], damage_dealt=5, life_lost=1),
+            self.reply(4, "battle", [0, 0, 0], stage_cleared=1, damage_dealt=5),
+            self.reply(5, "battle", [0, 0, 0], stage_cleared=1),
+        ], profile="stage3_polish")
+        rewards = [env.step(TacticalAction.BALANCED)[4]["reward_terms"]["stage_dps_bonus"] for _ in range(4)]
+        self.assertAlmostEqual(rewards[0], .6 * (.6 * .5 + .4 * .25))
+        self.assertEqual(rewards[1:], [0, 0, 0])
+        self.assertAlmostEqual(env.episode_reward_terms["stage_dps_bonus"], rewards[0])
 
     def test_conditional_polish_rewards_gate_on_deathless_stage_and_clear(self):
         env = self.environment([

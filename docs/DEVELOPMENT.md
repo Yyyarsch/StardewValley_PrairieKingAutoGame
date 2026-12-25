@@ -106,7 +106,28 @@ run=build/rl/original_tactical_ppo_v2/runs/RUN_ID
 ./build/tools/rl-env/bin/python src/prairieking_training/evaluate.py "$run"/step_*.zip --promote
 ```
 
-每个评估回合在 game over 或最终 Boss 准胜点结束。默认用相同的 10 个种子逐一评估候选和当前已晋级模型，首次用原有平衡规则作为对照。晋级优先比较零损命准胜率。该项持平时，准胜率和平均到达关数都不能退步，再优先比平均损命。损命持平后依次比较准胜率、进度、两者都达到准胜点的种子耗时和普通道具拾取率。只有严格提升才保存 `best_model` 并导出。结果中的 `promotion.status` 为 `promoted` 或 `kept`。
+每个评估回合在 game over 或最终 Boss 准胜点结束。默认用相同的 10 个种子评估候选和对照。准胜率或零损命准胜率下降、平均损命上升都会阻止晋级。第二、三阶段还要分别与上一阶段冠军比较这三项。通过卡死率检查和生存限制后，依次比较准胜率、零损命准胜率、平均到达关数、平均损命、双方均准胜的种子耗时和拾取率。只有严格提升才保存 `best_model` 并导出。
+
+### 条件瞄准和清关奖励
+
+三个课程的 `stage_dps_bonus` 上限依次为 0、0.15、0.60。纯规则、旧模型和第一阶段沿用默认瞄准。第二、三阶段先按原规则判断是否需要 PPO 决策。只有选中 `AGGRESSIVE_AIM` 或其使用道具版本，且当前指令内能开火时，才允许调整射击方向。走位和道具选择保持原样。
+
+保命规则优先。只剩一个或没有安全移动方向、走位被规则固定时，沿用原瞄准。最近敌人净距须大于玩家半径的 3.5 倍。原地和按指令移动两种情况下，预计敌人接触时间都须大于 0.35 秒，弹丸接触时间须大于 0.30 秒。散射时每条弹道分别计算偏差和共线加分。评估中的 `dps_aim_changes` 记录实际改射方向的指令数，`dps_shots_observed` 记录这些指令期间观测到的新子弹数。两项都不能代表命中次数。
+
+本关零损命且收到过关回执时结算一次。每颗观测到的新子弹对应的有效伤害占 60%，每秒战斗伤害除以 8 占 40%，两项各封顶为 1。没有观测到子弹时第一项为 0。统计只使用战斗时间，不计过场和商店。原有即时伤害奖励独立保留。
+
+### 复查纯规则
+
+两个原版训练端点就绪后，在项目根目录运行以下命令。第一条用调参冠军的完整参数和原种子重新打 10 局，结果另存为 `build/rl/rule_tuning/rule_replay_*.json`，保留冠军和历史记录。第二条测当前默认参数，须指定一个新的输出目录，否则调参器会复用已有结果。
+
+```bash
+python src/prairieking_training/tune_rules.py --replay build/rl/rule_tuning/best_rule_params.json
+python src/prairieking_training/tune_rules.py --iterations 0 --episodes 10 --output build/rl/baseline_after_dps
+```
+
+两条命令都不训练 PPO。先比较准胜率、零损命准胜率和平均损命，再查看每个种子的差异。
+
+### 对比模型
 
 省略 `--promote` 可只看评估结果。按时间顺序传入多个模型可比较相邻权重。无已保存起点的批次可省略 `start.zip`，也可用 `--compare-baseline` 额外评估平衡规则。
 

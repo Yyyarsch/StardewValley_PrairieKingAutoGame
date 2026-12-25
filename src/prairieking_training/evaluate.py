@@ -12,11 +12,16 @@ import sys
 
 EVALUATION_SEED = 2000000
 DEFAULT_EPISODES = 10
+SURVIVAL_LOCKS = ("pre_final_boss_rate", "deathless_pre_final_boss_rate", "mean_lives_lost")
 CURRICULUM_REFERENCES = {
-    "curriculum_stage2_deathless": ("curriculum_stage1_clear_v2", ("pre_final_boss_rate",)),
-    "curriculum_stage3_polish": ("curriculum_stage2_deathless",
-                                 ("pre_final_boss_rate", "deathless_pre_final_boss_rate")),
+    "curriculum_stage2_deathless": ("curriculum_stage1_clear_v2", SURVIVAL_LOCKS),
+    "curriculum_stage3_polish": ("curriculum_stage2_deathless", SURVIVAL_LOCKS),
 }
+
+
+def survival_regressions(reference, candidate, keys=SURVIVAL_LOCKS):
+    return [key for key in keys if (candidate[key] > reference[key] if key == "mean_lives_lost"
+                                    else candidate[key] < reference[key])]
 
 
 def _seeds(episodes, seed, seeds):
@@ -136,8 +141,13 @@ def _combat_metrics(reports):
     def ratio(total, count):
         return stats[total] / stats[count] if stats[count] else None
 
+    def total_if_recorded(key):
+        return stats[key] if all(key in r.get("combat_stats", {}) for r in reports) else None
+
     return {"damage_per_shot": ratio("damage", "shots_observed"),
             "damage_per_second": ratio("damage", "seconds"),
+            "dps_aim_changes": total_if_recorded("dps_aim_changes"),
+            "dps_shots_observed": total_if_recorded("dps_shots_observed"),
             "graveyard_damage_per_second": ratio("grave_damage", "grave_seconds"),
             "graveyard_kill_latency": ratio("grave_latency", "grave_kills"),
             "target_switch_rate": ratio("target_switches", "target_pairs"),
@@ -206,44 +216,34 @@ def compare_reports(previous, current):
 
 
 def promotion_reason(reference, candidate, *, locked_metrics=()):
-    if any(candidate[key] < reference[key] for key in locked_metrics):
+    if survival_regressions(reference, candidate, set(SURVIVAL_LOCKS).union(locked_metrics)):
         return None
     stall_rate = candidate.get("stall_rate", 0.0)
     reference_stall = reference.get("stall_rate", 0.0)
     if stall_rate > 0 and stall_rate >= reference_stall:
         return None
     change = compare_reports(reference, candidate)
-    if change["stall_rate_delta"] < 0 and (
-            change["pre_final_boss_rate_delta"] < 0
-            or change["deathless_pre_final_boss_rate_delta"] < 0
-            or change["mean_stages_reached_delta"] < 0 or change["mean_lives_lost_delta"] > 0):
+    if change["stall_rate_delta"] < 0 and change["mean_stages_reached_delta"] < 0:
         return None
 
     # Clear rate is the top criterion, zero-death clear rate second.
     goal_rate = change["pre_final_boss_rate_delta"]
     if goal_rate > 0:
         return "pre_final_boss_rate"
-    if goal_rate < 0:
-        return None
 
     deathless = change["deathless_pre_final_boss_rate_delta"]
     if deathless > 0:
         return "deathless_pre_final_boss_rate"
-    if deathless < 0:
-        return None
 
     progress = change["mean_stages_reached_delta"]
     if progress < 0:
         return None
 
     lives = change["mean_lives_lost_delta"]
-    if lives > 0:
-        return None
-    if lives < 0:
-        return "mean_lives_lost"
-
     if progress > 0:
         return "mean_stages_reached"
+    if lives < 0:
+        return "mean_lives_lost"
 
     seconds = change["paired_goal_seconds_delta"]
     if seconds is not None and round(seconds, 6):
@@ -323,7 +323,9 @@ def _run_evaluation(argv):
         stats = read_stats(path, document)
         normalizer = make_normalizer(None, document["config"]["gamma"], stats, training=False)
         model = load_verified_model(path, document)
-        return evaluate(model, config, len(seeds), guard=guard, normalizer=normalizer, **options)
+        # Preserve the predecessor's aim capability when comparing across curricula.
+        own_config = {**config, "rewards": document["config"]["rewards"]}
+        return evaluate(model, own_config, len(seeds), guard=guard, normalizer=normalizer, **options)
 
     results = []
     for path, document in zip(args.models, documents):
@@ -357,7 +359,7 @@ def _run_evaluation(argv):
             metrics = entry["metrics"]
             entry["comparison_to_reference"] = compare_reports(reference, metrics)
             if stage_metrics is not None:
-                entry["curriculum_regressions"] = [key for key in locked_metrics if metrics[key] < stage_metrics[key]]
+                entry["curriculum_regressions"] = survival_regressions(stage_metrics, metrics, locked_metrics)
                 if entry["curriculum_regressions"]:
                     continue
             reason = promotion_reason(reference, metrics, locked_metrics=locked_metrics)

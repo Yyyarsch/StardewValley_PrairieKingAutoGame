@@ -22,6 +22,7 @@ from zipfile import ZipFile
 PROJECT = Path(__file__).resolve().parents[2]
 TOTAL_STAGES = 13  # The original campaign reports global whichWave values 0 through 12.
 TRAIN_LOG = "train.log"
+EARLY_STOP = "early_stop.json"
 MAX_NAVIGATION_RETRIES = 3
 MIN_TIMESTEPS, MAX_TIMESTEPS = 10000, 10000000
 ARCHIVE_RETENTION_STEPS = 500000
@@ -88,7 +89,7 @@ def load_config(value="real_game"):
              "stage_deathless_bonus": 1, "life_lost": -1, "game_over": -1, "damage_dealt": 1,
              "kills": 1, "items_picked": 1, "missed_items": -1, "coin_value": 1,
              "missed_coin_value": -1, "items_used": 0, "seconds": -1}
-    bonuses = {"stage_loot_bonus", "stage_speed_bonus", "clear_polish_bonus"}
+    bonuses = {"stage_loot_bonus", "stage_speed_bonus", "stage_dps_bonus", "clear_polish_bonus"}
     rewards = config["rewards"]
     if type(rewards) is not dict or not signs.keys() <= rewards.keys() <= signs.keys() | bonuses:
         raise ValueError("Incomplete original event rewards")
@@ -118,10 +119,33 @@ def matching_pair(archive, document=None):
         return False
 
 
+def guarded_resume(output):
+    """Only apply a pipeline decision to the exact latest ZIP evaluated in this stage."""
+    latest = resolve_checkpoint(output, "latest")
+    if latest is None:
+        return "auto", None
+    marker = output / EARLY_STOP
+    if marker.is_file():
+        decision = json.loads(marker.read_text(encoding="utf-8"))
+        if decision["latest_sha256"] == read_bundle(latest)["sha256"]:
+            mode = decision["next_resume"]
+            if mode not in ("best", "latest", "blocked"):
+                raise ValueError("Invalid early-stop resume decision")
+            # A previously blocked stage can resume once a champion has been promoted.
+            return ("best" if mode == "blocked" else mode), decision
+    return "latest", None
+
+
 def resolve_resume(output, requested="auto"):
     """Start new sessions from the verified winner; resume interrupted work explicitly."""
     if requested == "auto":
         return resolve_selected_model(output)
+    if requested == "best":
+        checkpoint = resolve_selected_model(output)
+        if checkpoint is None:
+            raise ValueError("No promoted champion in this stage to roll back to. "
+                             "Use --resume latest only to explicitly override early stopping.")
+        return checkpoint
     if requested == "latest":
         checkpoint = resolve_checkpoint(output, "latest")
         if checkpoint is None:
@@ -166,12 +190,21 @@ def resolve_checkpoint(output, name):
     return None
 
 
+def reward_contract(config):
+    rewards = config["rewards"].copy()
+    # A disabled bonus keeps the original stage-one checkpoint contract.
+    if rewards.get("stage_dps_bonus") == 0:
+        del rewards["stage_dps_bonus"]
+    return rewards
+
+
 def contract(config):
     from prairieking_training.normalization import CLIP_OBS, CLIP_REWARD, EPSILON
     return {"origin": "stardew-original", "engine": config["engine"],
         "control": "tactical-macro-step-v3", "progression": "continuous-full-rollout-v1",
         "normalization": {"clip_obs": CLIP_OBS, "clip_reward": CLIP_REWARD, "epsilon": EPSILON},
-        **{key: config[key] for key in ("rewards", "n_steps", "n_envs", "batch_size", "n_epochs",
+        "rewards": reward_contract(config),
+        **{key: config[key] for key in ("n_steps", "n_envs", "batch_size", "n_epochs",
             "learning_rate", "learning_rate_end", "gamma", "gae_lambda", "ent_coef", "net_arch")},
         "environment": {key: config["environment"][key] for key in
                         ("action_repeat", "max_steps", "time_cost_scale_seconds", "time_cost_max_multiplier")}}
@@ -402,7 +435,7 @@ def main(argv=None, *, write_log=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="real_game")
     parser.add_argument("--resume", nargs="?", const="latest", default="auto",
-                        help="Use latest to recover an interrupted session, or pass a checkpoint path")
+                        help="Use best for the verified stage champion, latest for interrupted work, or a ZIP path")
     parser.add_argument("--init-from", type=Path, metavar="CHECKPOINT_ZIP",
                         help="Initialize a fresh stage with a compatible actor and observation statistics, "
                              "including when the worker count changes")
@@ -480,7 +513,7 @@ def training_start(output, requested, init_path):
 
     if requested == "auto" and output.name == "curriculum_stage1_clear_v2":
         # Continue this reward version only. Cross-stage transfers require --init-from.
-        return resolve_checkpoint(output, "latest") or resolve_selected_model(output), None
+        requested, _ = guarded_resume(output)
     return resolve_resume(output, requested), None
 
 

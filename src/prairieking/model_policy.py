@@ -165,6 +165,8 @@ class ModelPolicy:
             if self.previous_run != state.run_key or self.tactic is None or gap is None or not 0 <= gap < self.period:
                 self.tactic = self.predict(encode_observation(state, decision.context))
                 self.previous_run, self.previous_time = state.run_key, state.captured_at
+            if self.document.get("dps_aim") is True:
+                return self.progression.tactical_action(state, decision, self.tactic, command_seconds=self.period)
         except (ValueError, KeyError, TypeError, ArithmeticError, IndexError) as error:
             raise PolicyUnavailable("模型推理失败或状态字段无效") from error
         return decision.action_for(self.tactic)

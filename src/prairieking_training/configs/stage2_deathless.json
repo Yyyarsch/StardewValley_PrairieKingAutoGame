@@ -40,6 +40,7 @@
     "seconds": -0.015,
     "stage_loot_bonus": 0.5,
     "stage_speed_bonus": 0.3,
+    "stage_dps_bonus": 0.15,
     "clear_polish_bonus": 3.0
   }
 }

@@ -185,6 +185,7 @@ class Action:
     valid_for: float = 0.12
     reason: str = "observe"
     use_item: bool = False
+    aim_target_id: int | None = None
 
     def __post_init__(self):
         if type(self.move) is not Direction or type(self.aim) is not Direction:

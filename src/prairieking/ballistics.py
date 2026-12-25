@@ -49,7 +49,7 @@ def alignment_error(state, shot, shift, age):
     return best
 
 
-def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None, *,
+def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None, *, aggressive=False,
               close_threat_weight=RuleParams.close_threat_weight, closing_speed_weight=RuleParams.closing_speed_weight):
     profile = state.combat
     if profile is None or not state.enemies:
@@ -77,6 +77,9 @@ def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None, *,
                     wall = min(wall, max(0.0, boundary))
             ray_cache[ray] = x, y, vx, vy, wall
     result = []
+    # Count distinct targets on the same unobstructed ray, not spread pellets.
+    ray_hits = {}
+    alternatives = []
     for target in targets:
         dx, dy = target.box.center[0] - px, target.box.center[1] - py
         dist = math.hypot(dx, dy)
@@ -116,8 +119,26 @@ def solutions(state, age=0.0, shift=(0.0, 0.0), preferred=None, *,
                 if (not candidate[0], candidate[2] if candidate[0] else candidate[1]) < (
                         not best[0], best[2] if best[0] else best[1]):
                     best = candidate
-            hit, miss, travel = best
-            utility = (100 if hit else 0) - min(miss, 200) * .15 - travel * 12 - min(hits_needed, 20) + urgency
-            options.append(Shot(target, direction, hit, miss, travel, utility))
-        result.append(max(options, key=lambda shot: (shot.hit, shot.utility)))
+            if aggressive:
+                for ray in rays:
+                    hit, miss, travel = predictions[ray]
+                    if hit:
+                        ray_hits.setdefault(ray, set()).add(target.identifier)
+                        utility = 100 - min(miss, 200) * .25 - travel * 12 - min(hits_needed, 20) + urgency
+                        alternatives.append((Shot(target, direction, True, miss, travel, utility), ray))
+            else:
+                hit, miss, travel = best
+                utility = (100 if hit else 0) - min(miss, 200) * .15 - travel * 12 - min(hits_needed, 20) + urgency
+                options.append(Shot(target, direction, hit, miss, travel, utility))
+        if options:
+            result.append(max(options, key=lambda shot: (shot.hit, shot.utility)))
+    if aggressive:
+        ranked = {}
+        for shot, ray in alternatives:
+            extra = min(2, len(ray_hits[ray]) - 1)
+            score = shot.utility + 2 * extra
+            key = shot.target.identifier
+            if key not in ranked or score > ranked[key].utility:
+                ranked[key] = Shot(shot.target, shot.direction, True, shot.miss, shot.travel, score)
+        return tuple(ranked.values())
     return tuple(result)

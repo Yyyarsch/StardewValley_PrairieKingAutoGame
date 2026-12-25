@@ -32,6 +32,22 @@ def stationary_contact(player, threat, duration):
     return contact_time(tx - x, ty - y, threat.vx, threat.vy, contact_box(player, threat.box), duration)
 
 
+def _contact_during_step(player, threat, vx, vy, duration, horizon):
+    """Check both holding position and taking one command, then stopping."""
+    x, y = player.center
+    tx, ty = threat.box.center
+    rx, ry = tx - x, ty - y
+    bounds = contact_box(player, threat.box)
+    if contact_time(rx, ry, threat.vx, threat.vy, bounds, horizon) <= horizon:
+        return True
+    dx, dy = threat.vx - vx, threat.vy - vy
+    if contact_time(rx, ry, dx, dy, bounds, duration) <= duration:
+        return True
+    # Both windows are whole native ticks. Keep the last one inside the contact test.
+    remaining = (round(horizon * 60) - round(duration * 60)) / 60
+    return contact_time(rx + dx * duration, ry + dy * duration, threat.vx, threat.vy, bounds, remaining) <= remaining
+
+
 def _bullet_sweep(bullets, vx, vy, motion_time):
     """Minimum short and full gaps while moving, then standing at the endpoint."""
     short_gap = full_gap = math.inf
@@ -74,6 +90,7 @@ class RulePolicy:
     def _reset_battle_recovery(self):
         self.target_id = self.firing_goal = self.firing_target = None
         self.keep_until = self.next_firing_search = 0.0
+        self.attack_target_id, self.attack_keep_until = None, 0.0
         self.idle_decisions = 0
         self.last_position = self.previous_distinct_position = None
         self.enemy_health = {}
@@ -199,6 +216,44 @@ class RulePolicy:
                 self.distant_idle = 0
                 return route
         return None
+
+    def tactical_action(self, state, decision, tactic, *, command_seconds):
+        """Refine a selected PPO shot without changing which frames require a decision."""
+        action = decision.action_for(tactic)
+        context = decision.context
+        if (tactic is None or tactic.movement_mode is not TacticalAction.AGGRESSIVE_AIM
+                or not context.attack_mode or not context.clear_hit or action.aim is Direction.STOP
+                or state.combat is None or state.combat.shot_wait > command_seconds
+                or sum(gap > 0 for gap in context.clearance) <= 1
+                or all(other.move is action.move for other in decision.actions)):
+            return action
+
+        player = state.player.box
+        mx, my = action.move.value
+        speed = state.combat.diagonal_speed if mx and my else state.combat.move_speed
+        vx, vy = mx * speed, my * speed
+        for enemy in state.enemies:
+            gap = math.dist(player.center, enemy.box.center) - player.radius - enemy.box.radius
+            if gap <= 3.5 * player.radius or _contact_during_step(player, enemy, vx, vy, command_seconds, .35):
+                return action
+        if any(_contact_during_step(player, bullet, vx, vy, command_seconds, .30) for bullet in state.bullets):
+            return action
+
+        shift = vx * state.combat.shot_wait, vy * state.combat.shot_wait
+        options = solutions(state, shift=shift, preferred=self.attack_target_id, aggressive=True,
+                            close_threat_weight=self.params.close_threat_weight,
+                            closing_speed_weight=self.params.closing_speed_weight)
+        best = max(options, key=lambda shot: shot.utility, default=None)
+        if best is None:
+            return action
+        if state.captured_at < self.attack_keep_until:
+            best = next((shot for shot in options if shot.target.identifier == self.attack_target_id
+                         and shot.utility >= best.utility - 12), best)
+        if best.target.identifier != self.attack_target_id:
+            self.attack_target_id, self.attack_keep_until = best.target.identifier, state.captured_at + .18
+        if best.direction is action.aim:
+            return action
+        return replace(action, aim=best.direction, aim_target_id=best.target.identifier)
 
     def plan(self, state, *, age=None, command_seconds=.05):
         if not math.isfinite(command_seconds) or not 0 < command_seconds <= .2:
