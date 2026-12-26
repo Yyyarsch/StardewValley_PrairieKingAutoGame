@@ -12,7 +12,9 @@ param(
     [int]$WarmupRounds,
     [int]$MaxRollbacksPerBest,
     [double]$RegressionGoalDrop,
+    [double]$RegressionDeathlessDrop,
     [double]$RegressionLivesIncrease,
+    [string]$HoldoutReport,
     [switch]$SkipTests,
     [string]$InitFrom
 )

@@ -177,7 +177,7 @@ class StartupTests(unittest.TestCase):
         stages = (
             ("stage1_clear", .0003, .00003, .005, [100, 100, 60, 12, 6, -10, -50, .008, .01, -.015, .5, .3, 3]),
             ("stage2_deathless", .00015, .00002, .005, [80, 80, 60, 10, 10, -16, -40, .006, .01, -.015, .5, .3, 3]),
-            ("stage3_polish", .00005, .00001, .003, [80, 80, 60, 10, 10, -16, -40, .006, .01, -.03, 1, .6, 6]),
+            ("stage3_polish", .00002, .000008, .001, [80, 80, 60, 10, 10, -16, -40, .006, .01, -.03, 1, .6, 6]),
         )
         reward_keys = ("victory", "pre_final_boss", "deathless_bonus", "stage_cleared", "stage_deathless_bonus",
                        "life_lost", "game_over", "damage_dealt", "kills", "seconds",
@@ -1723,12 +1723,15 @@ class OriginalTransitionTests(unittest.TestCase):
         self.assertTrue(done)
         deaths = info["episode"]["deaths"]
         self.assertEqual(info["episode"]["combat_stats"]["trap:bullet"], 1)
-        self.assertEqual(deaths, {"by_stage": {"0-4": 1, "2-8": 1},
+        first = deaths["first"]
+        self.assertEqual((first["stage"], first["cause"], first["flags"]),
+                         ("0-4", "bullet", ["trap", "item:9", "route", "rule"]))
+        self.assertEqual(deaths, {"first": first, "by_stage": {"0-4": 1, "2-8": 1},
                                   "by_cause": {"bullet": 1, "enemy_-1": 1},
                                   "flags": {"trap": 1, "item": 1, "route": 1, "rule": 1},
                                   "last": "2-8 enemy_-1 (384,384)"})
         env.reset(seed=42)
-        self.assertEqual(env.episode_deaths, {"by_stage": {}, "by_cause": {}, "flags": {}, "last": None})
+        self.assertEqual(env.episode_deaths, {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None, "last": None})
         self.assertEqual(deaths["by_cause"], {"bullet": 1, "enemy_-1": 1})
 
     def test_death_telemetry_counts_automatic_losses_and_unknown_causes(self):

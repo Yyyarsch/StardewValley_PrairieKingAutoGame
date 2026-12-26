@@ -1,6 +1,6 @@
 """Gymnasium client for actual original-game processes. No simulator or fallback."""
 
-from collections import Counter
+from collections import Counter, deque
 import json
 import math
 import socket
@@ -467,8 +467,35 @@ class OriginalGameEnv(gym.Env):
 
     def _deaths(self, *, reset=False):
         if reset or getattr(self, "episode_deaths", None) is None:
-            self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "last": None}
+            self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None, "last": None}
+            # Native commands advance action_repeat ticks at 60 Hz. Retain at most one second.
+            self._loss_window = deque(maxlen=60 // self.settings["action_repeat"])
+            self._loss_stage = None
         return self.episode_deaths
+
+    def _remember_decision(self, tactic, receipt):
+        """Record compact pre-command context, including rule-only steps inside a PPO action."""
+        if self._deaths()["first"] is not None:
+            return
+        stage = tuple(self.raw["scalars"][2:4])
+        if self.state.scene is not Scene.BATTLE or self._loss_stage != stage:
+            self._loss_window.clear()
+            self._loss_stage = stage
+            if self.state.scene is not Scene.BATTLE:
+                return
+        now = round(self.raw["scalars"][12])
+        while self._loss_window and now - self._loss_window[0]["time_ms"] >= 1000:
+            self._loss_window.popleft()
+        context = self.decision.context
+        effective = self.decision.rl_effective
+        self._loss_window.append({
+            "time_ms": now, "position": list(self.state.player.box.center),
+            "safe_directions": sum(gap > 0 for gap in context.clearance),
+            "threat_ttc_ms": round(context.threat_ttc * 1000) if math.isfinite(context.threat_ttc) else None,
+            "held_item": self.raw["held_item"], "can_use_item": RulePolicy._can_use_item(self.raw),
+            "rl_effective": effective, "ppo_tactic": tactic.name if effective and tactic is not None else None,
+            "action": list(receipt["action"]), "input_ticks": receipt["input_ticks"],
+        })
 
     def _record_loss(self, before, state, decision, reason, count):
         deaths = self._deaths()
@@ -490,6 +517,10 @@ class OriginalGameEnv(gym.Env):
             key = tag.partition(":")[0]
             deaths["flags"][key] = deaths["flags"].get(key, 0) + count
         x, y = state.player.box.center
+        if deaths["first"] is None:
+            deaths["first"] = {"stage": stage, "cause": cause, "flags": tags, "position": [x, y],
+                               "phase": before["guidance"]["phase"], "decisions": list(self._loss_window)}
+            self._loss_window.clear()
         suffix = f" [{','.join(tags)}]" if tags else ""
         deaths["last"] = f"{stage} {cause} ({round(x)},{round(y)}){suffix}"
 
@@ -505,6 +536,7 @@ class OriginalGameEnv(gym.Env):
         receipt = input_receipt(packet, action, ticks)
         before_state, before_decision = self.state, self.decision
         rule_reason = self.progression.last_reason
+        self._remember_decision(tactic, receipt)
         self._record_combat(before, before_decision, events, receipt)
         self.read(packet)
         if events["life_lost"]:

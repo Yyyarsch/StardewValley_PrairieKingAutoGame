@@ -129,7 +129,7 @@ def guarded_resume(output):
         decision = json.loads(marker.read_text(encoding="utf-8"))
         if decision["latest_sha256"] == read_bundle(latest)["sha256"]:
             mode = decision["next_resume"]
-            if mode not in ("best", "latest", "blocked"):
+            if mode not in ("best", "latest", "blocked", "retry-transfer"):
                 raise ValueError("Invalid early-stop resume decision")
             # A previously blocked stage can resume once a champion has been promoted.
             return ("best" if mode == "blocked" else mode), decision
@@ -214,6 +214,25 @@ def linear_schedule(start, end):
     return lambda remaining: end + (start - end) * max(0.0, min(1.0, remaining))
 
 
+def apply_lr_cap(model, schedule, requested):
+    """Clamp after SB3 has restored the optimizer. Keep the ceiling in the PPO ZIP."""
+    previous = vars(model).get("lr_cap")
+    if requested is None and previous is None:
+        return
+    groups = model.policy.optimizer.param_groups
+    rates = [group["lr"] for group in groups]
+    limits = rates + [value for value in (previous, requested) if value is not None]
+    if not groups or any(not math.isfinite(value) or value <= 0 for value in limits):
+        raise ValueError("Expected a positive finite optimizer learning rate and cap")
+    cap = min(limits)
+    model.lr_cap = cap
+    # SB3 uses lr_schedule during updates, and rebuilds it from learning_rate on load.
+    model.learning_rate = model.lr_schedule = lambda remaining: min(cap, schedule(remaining))
+    for group in groups:
+        group["lr"] = cap
+    print(f"[RL lr] requested={requested}; optimizer={min(rates):g}; cap={cap:g}", flush=True)
+
+
 def read_bundle(path, config=None):
     from prairieking.real_observation import metadata
     from prairieking_training.normalization import read_stats
@@ -284,6 +303,11 @@ def verify_checkpoint(archive, model):
         with torch.random.fork_rng(devices=[]):
             restored = PPO.load(str(archive), device="cpu")
             check_model_finite(restored)
+            cap = vars(model).get("lr_cap")
+            if cap is not None and (vars(restored).get("lr_cap") != cap or restored.lr_schedule(1.0) > cap
+                                    or [g["lr"] for g in restored.policy.optimizer.param_groups] !=
+                                    [g["lr"] for g in model.policy.optimizer.param_groups]):
+                raise ValueError("Reloaded checkpoint changed the learning rate or its cap")
             expected, actual = model.policy.state_dict(), restored.policy.state_dict()
             if (restored.num_timesteps != model.num_timesteps or restored._n_updates != model._n_updates
                     or expected.keys() != actual.keys()
@@ -401,6 +425,9 @@ def save_model(model, output, name, config, *, normalization, report=None, publi
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "versions": {package: importlib.metadata.version(package)
                      for package in ("numpy", "gymnasium", "stable-baselines3", "torch", "psutil")}}
+    if vars(model).get("lr_cap") is not None:
+        document["lr_cap"] = model.lr_cap
+        document["optimizer_learning_rate"] = min(g["lr"] for g in model.policy.optimizer.param_groups)
     staging.with_suffix(".json").write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
     commit_checkpoint(artifact)
     print(f"[RL saved] {artifact} + {name}.json; steps={model.num_timesteps}; PPO_updates={model._n_updates}", flush=True)
@@ -440,7 +467,10 @@ def main(argv=None, *, write_log=False):
                         help="Initialize a fresh stage with a compatible actor and observation statistics, "
                              "including when the worker count changes")
     parser.add_argument("--timesteps", type=int, help="Override the cumulative target for policy transitions")
+    parser.add_argument("--lr-cap", type=float, help="Limit the learning rate without raising a restored rate")
     args = parser.parse_args(argv)
+    if args.lr_cap is not None and not 0 < args.lr_cap < math.inf:
+        parser.error("--lr-cap must be a positive finite number")
     try:
         config, output = load_config(args.config)
     except (OSError, ValueError, KeyError) as error:
@@ -502,6 +532,19 @@ def make_vector(config, engines, guard):
 
 def training_start(output, requested, init_path):
     """Return either a full resume or an actor-only transfer, never both."""
+    if requested == "retry-transfer":
+        from prairieking_training.evaluate import CURRICULUM_REFERENCES
+
+        mode, decision = guarded_resume(output)
+        if (init_path is not None or output.name not in CURRICULUM_REFERENCES
+                or mode != "retry-transfer" or decision["action"] != "rollback"
+                or resolve_checkpoint(output, "best_model") is not None):
+            raise ValueError("Transfer retry requires an evaluated rejection before the first stage promotion")
+        previous = output.parent / CURRICULUM_REFERENCES[output.name][0]
+        source = resolve_selected_model(previous)
+        if source is None or read_bundle(source)["sha256"] != decision.get("transfer_sha256"):
+            raise ValueError("The previous stage champion changed. Recheck the transfer source.")
+        return None, source
     if init_path is not None:
         if requested != "auto":
             raise ValueError("--init-from cannot be combined with --resume other than auto")
@@ -691,6 +734,7 @@ def run_training(args, config, output, parser):
                     for tactic in TacticalAction:
                         if tactic.use_now:
                             bias[tactic] = -0.3
+        apply_lr_cap(model, schedule, args.lr_cap)
         training_logger = configure(str(output), format_strings=[])
         model.set_logger(training_logger)
         callback = Progress()
