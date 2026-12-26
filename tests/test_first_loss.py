@@ -39,6 +39,18 @@ class FirstLossTests(unittest.TestCase):
         env._record_loss(env.raw, env.state, env.decision, "observe", 1)
         return env.episode_deaths["first"]
 
+    def test_boss_route_bullets_count_later_losses_and_exclude_other_causes(self):
+        from prairieking_training.evaluate import _combat_metrics
+        env = self.env
+        self.record(50)
+        with patch("prairieking_training.env._likely_cause", side_effect=["bullet", "bullet", "enemy_3", "bullet"]):
+            for stage, reason in [((0, 4), "observe"), ((0, 4), "route around blockers"),
+                                  ((2, 8), "route around blockers"), ((2, 8), "distant recovery")]:
+                env.raw["scalars"][2:4] = stage
+                env._record_loss(env.raw, env.state, env.decision, reason, 1)
+        metrics = _combat_metrics([{"combat_stats": env.combat_stats}])
+        self.assertEqual(metrics["boss_route_bullet_losses"], {"0-4": 1, "2-8": 1})
+
     def test_only_first_loss_includes_one_second_of_native_commands(self):
         for ms in range(0, 1500, 50):
             self.record(ms)

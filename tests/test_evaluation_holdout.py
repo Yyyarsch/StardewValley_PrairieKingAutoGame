@@ -24,6 +24,27 @@ class HoldoutTests(unittest.TestCase):
                 "levels": [(1, 12)], "r": 1, "time_limit": False, "terminal_reason": "before_final_boss_defeat",
                 "deaths": {"by_stage": {"1-9": lost}, "first": first if lost else None}}
 
+    def test_rules_against_replays_only_rules_and_pairs_saved_json_times(self):
+        config, _ = load_config("stage2_deathless")
+        document = {"config": config, "training_contract": {}, "sha256": "a" * 64}
+        old = evaluation._aggregate_reports([self.episode(2)] * 20, self.seeds)
+        prior = {"baseline": old, "holdout": {"checkpoint_sha256": document["sha256"], "pairs": [
+            {"seed": s, "baseline": {"life_lost": 2}} for s in self.seeds]}}
+        with patch.object(Path, "read_text", return_value=json.dumps(prior)), patch(
+                "prairieking_training.train.read_bundle", return_value=document), patch(
+                "prairieking_training.memory.MemoryGuard"), patch(
+                "prairieking_training.train.load_verified_model") as model, patch.object(
+                evaluation, "evaluate_reports", return_value=[self.episode(1)] * 20) as replay:
+            result = evaluation._run_evaluation(["best_model.zip", "--rules-against", "eval_old.json", "--parallel"])
+        model.assert_not_called()
+        replay.assert_called_once()
+        self.assertIsNone(replay.call_args.args[0])
+        self.assertEqual(replay.call_args.args[2], self.seeds)
+        self.assertTrue(replay.call_args.kwargs["parallel"])
+        self.assertEqual(result["comparison_to_previous"]["successful_seed_pairs"], 20)
+        self.assertEqual(result["comparison_to_previous"]["mean_lives_lost_delta"], -1)
+        self.assertEqual(result["pairs"][-1]["life_lost_delta"], -1)
+
     def test_cli_preserves_metrics_and_matches_first_losses_by_seed_without_publishing(self):
         seeds = self.seeds[::-1]
         config, output = load_config("stage2_deathless")

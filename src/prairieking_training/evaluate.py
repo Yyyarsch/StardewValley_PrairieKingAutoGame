@@ -153,6 +153,8 @@ def _combat_metrics(reports):
             "damage_per_second": ratio("damage", "seconds"),
             "dps_aim_changes": total_if_recorded("dps_aim_changes"),
             "dps_shots_observed": total_if_recorded("dps_shots_observed"),
+            "boss_route_bullet_losses": {stage: total_if_recorded("route_bullet:" + stage)
+                                         for stage in ("0-4", "2-8")},
             "graveyard_damage_per_second": ratio("grave_damage", "grave_seconds"),
             "graveyard_kill_latency": ratio("grave_latency", "grave_kills"),
             "target_switch_rate": ratio("target_switches", "target_pairs"),
@@ -315,6 +317,8 @@ def _run_evaluation(argv):
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--seeds", help="Comma-separated unique evaluation seeds (overrides --episodes)")
     parser.add_argument("--compare-baseline", action="store_true", help="Replay the same seeds with balanced rules")
+    parser.add_argument("--rules-against", type=Path, metavar="HOLDOUT",
+                        help="Only replay the rules on a paired report's seeds using its checkpoint config")
     parser.add_argument("--output", type=Path, help="Also save a new eval_*.json report without overwriting files")
     parser.add_argument("--promote", action="store_true",
                         help="Publish only a candidate that improves on the selected model or balanced rules")
@@ -322,6 +326,9 @@ def _run_evaluation(argv):
                         help="Require a survival improvement and recheck the winner on 20 additional seeds")
     parser.add_argument("--port", type=int, help="Override the local/SSH-forwarded original adapter port")
     args = parser.parse_args(argv)
+    if args.rules_against and (len(args.models) != 1 or args.promote or args.compare_baseline or args.seeds is not None
+                               or args.episodes != DEFAULT_EPISODES):
+        parser.error("--rules-against requires one checkpoint and uses the report's seeds without promotion")
     if args.survival_only and not args.promote:
         parser.error("--survival-only requires --promote")
     if args.output is not None and (not args.output.match("eval_*.json") or not args.output.parent.is_dir()
@@ -388,14 +395,31 @@ def _run_evaluation(argv):
         return evaluate(model, own_config, len(batch), guard=guard, normalizer=normalizer, outcomes=model_rows,
                         seeds=batch, parallel=args.parallel)
 
-    results = []
-    for path, document in zip(args.models, documents):
-        metrics = evaluate_checkpoint(path, document)
-        entry = {"checkpoint": str(path), "steps": document["num_timesteps"], "metrics": metrics}
-        if results:
-            entry["comparison_to_previous"] = compare_reports(results[-1]["metrics"], metrics)
-        results.append(entry)
-    result = {"checkpoints": results} if len(results) > 1 or args.promote else results[0]["metrics"]
+    if args.rules_against:
+        prior = json.loads(args.rules_against.read_text(encoding="utf-8-sig"))
+        if prior["holdout"]["checkpoint_sha256"] != documents[0]["sha256"]:
+            parser.error("Holdout belongs to a different checkpoint")
+        old = prior["baseline"]
+        seeds = _seeds(None, None, old["seeds"])
+        pairs = prior["holdout"]["pairs"]
+        if seeds != [p["seed"] for p in pairs] or old["episodes"] != len(seeds):
+            parser.error("Holdout baseline and paired seeds disagree")
+        old["goal_seconds_by_seed"] = {int(k): v for k, v in old["goal_seconds_by_seed"].items()}
+        rows = []
+        current = evaluate(None, config, guard=guard, seeds=seeds, parallel=args.parallel, outcomes=rows)
+        result = {"baseline": current, "comparison_to_previous": compare_reports(old, current),
+                  "pairs": [{"seed": p["seed"], "current": row,
+                             "life_lost_delta": row["life_lost"] - p["baseline"]["life_lost"]}
+                            for p, row in zip(pairs, rows, strict=True)]}
+    else:
+        results = []
+        for path, document in zip(args.models, documents):
+            metrics = evaluate_checkpoint(path, document)
+            entry = {"checkpoint": str(path), "steps": document["num_timesteps"], "metrics": metrics}
+            if results:
+                entry["comparison_to_previous"] = compare_reports(results[-1]["metrics"], metrics)
+            results.append(entry)
+        result = {"checkpoints": results} if len(results) > 1 or args.promote else results[0]["metrics"]
     if args.compare_baseline or (args.promote and selected is None and previous_champion is None):
         print("[RL evaluate] balanced rules", file=sys.stderr, flush=True)
         if paired:
@@ -499,6 +523,9 @@ def _run_evaluation(argv):
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2, allow_nan=False)
         print(f"[RL evaluate] report={args.output}", file=sys.stderr, flush=True)
+        if args.rules_against:
+            # The per-seed one-second traces are already saved in the report.
+            return {key: result[key] for key in ("baseline", "comparison_to_previous")}
     return result
 
 

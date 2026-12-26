@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from prairieking.ballistics import Shot, overlap_time, solutions
 from prairieking.navigation import can_hit_from, exit_action, firing_destination
 from prairieking.policy import RulePolicy
-from prairieking.state import Box, Combat, TacticalAction, Direction, GameState, Scene, Track
+from prairieking.state import Action, Box, Combat, TacticalAction, Direction, GameState, Scene, Track
 
 
 class ShootingTests(unittest.TestCase):
@@ -287,6 +287,74 @@ class ShootingTests(unittest.TestCase):
         decision = RulePolicy().plan(state, age=0)
         self.assertEqual(decision.context.threat_ttc, float("inf"))
         self.assertNotEqual(decision.action_for(TacticalAction.BALANCED).move.value[1], 0)
+
+    def test_boss_route_rejects_late_bullet_after_short_step(self):
+        base = self.blocked_state()
+        # At .50 s the bullet overlaps a right step (x=129) but clears a left step (x=111).
+        bullet = Track(3, "bullet", Box(134, 116, 8, 8), 1, 0, 480)
+        boss = replace(base.enemies[0], native_kind=-1)
+        state = replace(base, enemies=(boss,), bullets=(bullet,))
+        for steps in (0, 59, 149):
+            with self.subTest(steps=steps), patch("prairieking.policy.firing_destination",
+                                                  return_value=(216, 360)), patch(
+                    "prairieking.policy.exit_action", return_value=Action(Direction.RIGHT)):
+                policy = RulePolicy()
+                policy.run_key = state.run_key
+                policy.no_damage_steps = steps
+                decision = policy.plan(state, age=0)
+                self.assertTrue(decision.context.attack_mode)
+                self.assertNotIn("route around", decision.actions[0].reason)
+                if steps < 149:
+                    self.assertIn((216, 360), policy.deferred_goals)
+                else:
+                    self.assertIsNone(policy.distant_goal)
+                if steps:
+                    self.assertIsNot(decision.actions[0].move, Direction.RIGHT)
+
+    def test_boss_reversal_temporarily_excludes_lane(self):
+        base = self.blocked_state()
+        boss = replace(base.enemies[0], native_kind=-1)
+        policy = RulePolicy()
+        goal = (216, 360)
+        with patch("prairieking.policy.can_hit_from", return_value=True), patch(
+                "prairieking.policy.firing_destination", side_effect=[goal, None, goal]) as search:
+            for offset, delta in ((0, 0), (9, .05), (0, .10)):
+                player = replace(base.player, box=Box(108 + offset, 348, 24, 24))
+                state = replace(base, player=player, enemies=(boss,), captured_at=100 + delta)
+                action = policy.choose(state, age=0)
+            self.assertNotIn("route around", action.reason)
+            self.assertIsNone(policy.firing_goal)
+            policy.choose(replace(state, captured_at=100.30), age=0)
+            self.assertIn(goal, search.call_args.kwargs["excluded"])
+            policy.choose(replace(state, captured_at=100.65), age=0)
+            self.assertNotIn(goal, search.call_args.kwargs["excluded"])
+
+    def test_short_escape_uses_open_gap_without_crossing_walls(self):
+        base = self.blocked_state()
+        # Only a short step toward the centre fits before the next bend.
+        walls = (Box(56, 300, 48, 120), Box(100, 296, 96, 48),
+                 Box(100, 376, 96, 48), Box(151, 340, 48, 48))
+        state = replace(base, obstacles=walls, shot_obstacles=())
+        decision = RulePolicy().plan(state, age=0)
+        self.assertTrue(decision.context.attack_mode)
+        self.assertFalse(any(g > 0 for g in decision.context.clearance))
+        self.assertIs(decision.actions[0].move, Direction.RIGHT)
+        self.assertIn("short clearance escape", decision.actions[0].reason)
+        sealed = replace(state, obstacles=walls + (Box(136, 340, 48, 48),))
+        self.assertIs(RulePolicy().choose(sealed, age=0).move, Direction.STOP)
+
+    def test_surrounded_attack_frame_relaxes_clearance_without_aim_or_loot(self):
+        base = self.blocked_state()
+        # A full stride approaches one of the four enemies too closely.
+        enemies = tuple(Track(i, "enemy", Box(120 + dx - 12, 360 + dy - 12, 24, 24), 1)
+                        for i, (dx, dy) in enumerate(((70, 0), (-70, 0), (0, 70), (0, -70)), 1))
+        state = replace(base, enemies=enemies, obstacles=(), shot_obstacles=())
+        decision = RulePolicy().plan(state, age=0)
+        self.assertTrue(decision.context.attack_mode)
+        self.assertFalse(any(g > 0 for g in decision.context.clearance))
+        self.assertIn("short clearance escape", decision.actions[0].reason)
+        self.assertEqual(decision.actions[0].move.value[0], 1)
+        self.assertFalse(decision.rl_effective)
 
     def test_short_route_checks_bullet_after_player_stops(self):
         # The rightward step ends at x=129. The bullet crosses y=360

@@ -118,6 +118,15 @@ run=build/rl/original_tactical_ppo_v2/runs/RUN_ID
 
 脚本先运行离线测试，再核对 `build/rl/curriculum_stage2_deathless/eval_unseen20.json`。缺少报告、冠军 SHA256 变更或种子不匹配时，用 2000010–2000029 双端口对比冠军和纯规则，各 20 局。冠军须达到至少 90% 准胜率，准胜率和零损命准胜率均不低于纯规则，平均损命更少且没有卡死。验收失败会保存报告并停止，不进入 Stage 3。已匹配的失败报告也会阻止启动。
 
+修改共用规则后，可单独复测旧报告中的纯规则组。以下命令通过冠军清单校验来源并读取原配置，按原种子顺序配对，跳过 PPO 推理、训练和晋级。输出文件名须未被占用。
+
+```powershell
+$dir = "build/rl/curriculum_stage2_deathless"
+.\build\tools\rl-env\python.exe src/prairieking_training/evaluate.py "$dir/best_model.zip" --rules-against "$dir/eval_unseen20.json" --parallel --output "$dir/eval_rules20.json"
+```
+
+`comparison_to_previous` 为新版减旧版，`pairs` 保留每个种子的损命差及新版首死轨迹。`boss_route_bullet_losses` 统计两场 Boss 战中带绕障或恢复标签、按最后可见状态推断为弹幕的所有损命。复测不会替换原门禁报告，针对这些种子改过规则后应另用独立种子确认泛化。
+
 首次训练从 Stage 2 冠军迁移策略和观测统计。每轮从实际起点增加约 5 万步，收完最后一个 rollout 再评估。Stage 3 学习率从 `2e-5` 线性衰减至 `8e-6`，熵系数为 `0.001`。恢复时学习率不超过已保存的优化器学习率，回滚重试的上限为 `1e-5`。
 
 第二、三阶段的脚本选模只接受生存指标提升。常规初筛用 2000000–2000009，候选通过后用 2000100–2000119 与本阶段及上一阶段可用的冠军复核。准胜率、零损命准胜率和平均损命均不得退步。初筛和复核均达到 100% 准胜、至少 90% 零损命准胜、零卡死时提前结束。

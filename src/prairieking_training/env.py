@@ -436,7 +436,8 @@ class OriginalGameEnv(gym.Env):
         return terms
 
     def _reset_combat_stats(self):
-        self.combat_stats = Counter(dps_aim_changes=0, dps_shots_observed=0)
+        self.combat_stats = Counter(dps_aim_changes=0, dps_shots_observed=0,
+                                    **{"route_bullet:0-4": 0, "route_bullet:2-8": 0})
         self.last_firing_target = None
 
     def _record_combat(self, before, decision, events, receipt):
@@ -511,6 +512,8 @@ class OriginalGameEnv(gym.Env):
             tags.append(f"item:{before['held_item']}")
         if "route around" in reason or "recovery" in reason:
             tags.append("route")
+            if cause == "bullet" and stage in ("0-4", "2-8"):
+                self.combat_stats["route_bullet:" + stage] += count
         if decision is not None and not decision.rl_effective:
             tags.append("rule")
         for tag in tags:
