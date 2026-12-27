@@ -39,7 +39,19 @@ foreach ($key in $PSBoundParameters.Keys) {
 
 Push-Location $projectRoot
 try {
-    if (-not $SkipTests) {
+    if ($Config -and [System.IO.Path]::GetFileNameWithoutExtension($Config) -eq 'residual') {
+        if ($SkipTests) { throw 'Residual training requires the complete offline suite.' }
+        & $pythonExe -B -c @'
+import sys, unittest
+sys.path.insert(0, 'src')
+suite = unittest.defaultTestLoader.discover('tests', pattern='test_*.py')
+result = unittest.TextTestRunner().run(suite)
+for case, reason in result.skipped:
+    print(case, reason)
+sys.exit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)
+'@
+        if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed or skipped. Residual training did not start.' }
+    } elseif (-not $SkipTests) {
         Write-Host '[Pipeline] Running offline unit tests...' -ForegroundColor Cyan
         & $pythonExe -B -m unittest discover -s tests -p 'test_*.py'
         if ($LASTEXITCODE -ne 0) {

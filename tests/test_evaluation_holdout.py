@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from prairieking_training import evaluate as evaluation
@@ -19,10 +19,12 @@ class HoldoutTests(unittest.TestCase):
 
     @staticmethod
     def episode(lost=0):
-        first = {"stage": "1-9", "cause": "enemy_3", "flags": ["trap"], "decisions": [{"safe": 1}]}
+        first = {"stage": "1-9", "cause": "enemy_3", "flags": ["trap"], "category": "corner_trap",
+                 "trace": ["-50ms (100,147) e=100 sd=0 ttc=50 q=0/1/5/3 m=0 a=D u=0 rl=-"]}
         return {**dict.fromkeys(EVENT_KEYS, 0), "pre_final_boss": 1, "life_lost": lost, "seconds": 100,
                 "levels": [(1, 12)], "r": 1, "time_limit": False, "terminal_reason": "before_final_boss_defeat",
-                "deaths": {"by_stage": {"1-9": lost}, "first": first if lost else None}}
+                "deaths": {"by_stage": {"1-9": lost}, "by_category": {"corner_trap": lost},
+                           "first": first if lost else None}}
 
     def test_rules_against_replays_only_rules_and_pairs_saved_json_times(self):
         config, _ = load_config("stage2_deathless")
@@ -35,7 +37,8 @@ class HoldoutTests(unittest.TestCase):
                 "prairieking_training.memory.MemoryGuard"), patch(
                 "prairieking_training.train.load_verified_model") as model, patch.object(
                 evaluation, "evaluate_reports", return_value=[self.episode(1)] * 20) as replay:
-            result = evaluation._run_evaluation(["best_model.zip", "--rules-against", "eval_old.json", "--parallel"])
+            result = evaluation._run_evaluation(*evaluation._parse_args(
+                ["best_model.zip", "--rules-against", "eval_old.json", "--parallel"]))
         model.assert_not_called()
         replay.assert_called_once()
         self.assertIsNone(replay.call_args.args[0])
@@ -62,23 +65,30 @@ class HoldoutTests(unittest.TestCase):
             replay = stack.enter_context(patch.object(evaluation, "evaluate_reports", side_effect=[rows, baseline]))
             stdout = stack.enter_context(redirect_stdout(StringIO()))
             stderr = stack.enter_context(redirect_stderr(StringIO()))
-            stack.enter_context(patch.object(Path, "exists", return_value=False))
-            stack.enter_context(patch.object(Path, "is_symlink", return_value=False))
-            file = stack.enter_context(patch.object(Path, "open", mock_open()))
+            stack.enter_context(patch.object(Path, "exists", return_value=True))
+            stack.enter_context(patch.object(Path, "is_file", return_value=True))
+            files = {}
+            stack.enter_context(patch.object(evaluation, "write_json", side_effect=files.__setitem__))
             rc = evaluation.main([str(output / "best_model.zip"), "--seeds", ",".join(map(str, seeds)),
                                   "--parallel", "--compare-baseline", "--output", "eval_unseen20.json"])
         self.assertEqual(rc, 0)
         save.assert_not_called()
-        file.assert_called_once_with("x", encoding="utf-8")
         self.assertEqual([c.args[2] for c in replay.call_args_list], [seeds, seeds])
         self.assertTrue(all(c.kwargs["parallel"] for c in replay.call_args_list))
         self.assertIsNone(replay.call_args_list[-1].args[0])
-        self.assertIn("[RL holdout]", stderr.getvalue())
-        result = json.loads(stdout.getvalue())
-        self.assertEqual(json.loads("".join(c.args[0] for c in file().write.call_args_list)), result)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("saved=eval_latest.json", stdout.getvalue())
+        self.assertIn("delta goal=", stdout.getvalue())
+        self.assertLessEqual(len(stdout.getvalue().splitlines()), 8)
+        self.assertNotIn("trace", stdout.getvalue())
+        result = files[Path("eval_unseen20.json")]
+        self.assertEqual(files[Path(__file__).resolve().parents[1] / "eval_latest.json"], result)
+        self.assertEqual(result["optimized"]["deaths"]["by_category"]["corner_trap"], 3)
+        self.assertEqual(result["optimized"]["deaths"]["first_loss_by_category"]["corner_trap"], 1)
+        self.assertEqual(sum(result["baseline"]["deaths"]["by_category"].values()), 20)
         self.assertEqual(result["optimized"]["deaths"]["by_stage"]["1-9"], 3)
         self.assertEqual(result["optimized"]["deaths"]["first_loss_by_stage"], {"1-9": 1})
-        self.assertNotIn("decisions", json.dumps(result["optimized"]))
+        self.assertNotIn("trace", json.dumps(result["optimized"]))
         holdout = result["holdout"]
         self.assertTrue(holdout["passed"])
         self.assertTrue(holdout["target_90_met"])
@@ -116,13 +126,37 @@ class HoldoutTests(unittest.TestCase):
             result = evaluation._holdout(full, {**full, "mean_lives_lost": 1}, document, rows, rows)
             self.assertFalse(result["passed"] or result["target_90_met"] or result["target_100_met"])
 
-    def test_invalid_and_existing_output_paths_fail_before_replay(self):
+    def test_invalid_and_linked_output_paths_fail_before_replay(self):
         with redirect_stderr(StringIO()), patch.object(evaluation, "evaluate_reports") as replay:
-            for path in ("best_model.json", "eval_test.zip", "policy.json", "eval_already_saved.json"):
-                with self.subTest(path=path), patch.object(Path, "exists", return_value="already" in path):
+            for path in ("best_model.json", "eval_test.zip", "policy.json", "eval_link.json", "eval_bad:stream.json"):
+                with self.subTest(path=path), patch.object(Path, "is_symlink", return_value="link" in path):
                     with self.assertRaises(SystemExit):
                         evaluation.main(["best_model.zip", "--output", path])
             replay.assert_not_called()
+
+    def test_report_replace_only_after_complete_serialization(self):
+        destination = Path("eval_latest.json")
+        with patch.object(evaluation, "NamedTemporaryFile") as temp, patch.object(Path, "replace") as replace, \
+                patch.object(Path, "unlink") as unlink:
+            stream = temp.return_value.__enter__.return_value
+            stream.name = "only_this.pending.json"
+            with self.assertRaises(ValueError):
+                evaluation.write_json(destination, {"incomplete": float("nan")})
+            replace.assert_not_called()
+            unlink.assert_called_once_with(missing_ok=True)
+            stream.write.reset_mock()
+            evaluation.write_json(destination, {"complete": True})
+            self.assertEqual(temp.call_args.kwargs["dir"], destination.parent)
+            self.assertEqual(temp.call_args.kwargs["suffix"], ".pending.json")
+            replace.assert_called_once_with(destination)
+            self.assertEqual(json.loads("".join(c.args[0] for c in stream.write.call_args_list)), {"complete": True})
+
+    def test_trace_lines_round_trip_without_splitting_strings_or_changing_escapes(self):
+        trace = [f"-{age}ms (19,22) e=19 sd=0 ttc=- q=1/0/2/1 m=L a=D u=0 rl=B" for age in (1000, 50)]
+        data = {"first_loss": {"trace": trace}, "error": 'quoted "name"\nnext line'}
+        text = evaluation._report_text(data)
+        self.assertEqual(json.loads(text), data)
+        self.assertEqual(sum(line.startswith('"-') for line in text.splitlines()), 2)
 
     def test_survival_selection_does_not_promote_speed_or_pickups_alone(self):
         reference = {"stall_rate": 0, "pre_final_boss_rate": 1, "deathless_pre_final_boss_rate": .3,
@@ -137,6 +171,47 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual(evaluation.promotion_reason(reference, candidate, survival_only=True), "mean_lives_lost")
         for change in ({"pre_final_boss_rate": .9}, {"deathless_pre_final_boss_rate": .2}, {"stall_rate": .1}):
             self.assertIsNone(evaluation.promotion_reason(reference, {**candidate, **change}, survival_only=True))
+
+    def test_residual_rejects_one_failure_in_confirmation_before_writing_champion(self):
+        config, output = load_config("residual")
+        candidate, best = output / "latest.zip", output / "best_model.zip"
+        documents = {p: dict(config=config, sha256=str(p), num_timesteps=50000, ppo_updates=4,
+                             training_contract={}) for p in (candidate, best)}
+        scores = dict(pre_final_boss_rate=1., deathless_pre_final_boss_rate=0., mean_lives_lost=2.)
+        documents[best]["evaluation"] = dict(phase="deathless", phase_start=4096, confirmation=scores,
+                                             metrics=scores, anchors={"clear_anchor": "original"})
+
+        def replay(model, settings, seeds, **kwargs):
+            if model == best:
+                return [self.episode(2)] * len(seeds)
+            games = [self.episode()] * len(seeds)
+            if fail and len(seeds) == 20:
+                games[-1] = dict(self.episode(4), pre_final_boss=0, game_over=1, terminal_reason="game_over")
+            return games
+
+        for fail in (True, False):
+            with self.subTest(fail=fail), ExitStack() as stack:
+                for target in ("normalization.read_stats", "normalization.make_normalizer", "memory.MemoryGuard",
+                               "train.ensure_phase_anchors"):
+                    stack.enter_context(patch("prairieking_training." + target))
+                stack.enter_context(patch("prairieking_training.train.read_bundle",
+                                          side_effect=lambda p, *_: documents[p]))
+                stack.enter_context(patch("prairieking_training.train.load_verified_model", side_effect=lambda p, _: p))
+                stack.enter_context(patch("prairieking_training.train.resolve_selected_model", return_value=best))
+                stack.enter_context(patch.object(evaluation, "evaluate_reports", side_effect=replay))
+                save = stack.enter_context(patch("prairieking_training.train.save_model"))
+                result = evaluation._run_evaluation(*evaluation._parse_args([str(candidate), "--promote"]))
+                self.assertEqual(result["confirmation"]["passed"], not fail)
+                if fail:
+                    self.assertEqual(result["promotion"]["status"], "kept")
+                    save.assert_not_called()
+                else:
+                    save.assert_called_once()
+                    proof = save.call_args.kwargs["report"]
+                    self.assertEqual(proof["phase"], "polish")
+                    self.assertEqual(proof["phase_start"], 50000)
+                    self.assertEqual(proof["anchors"], {"clear_anchor": "original", "deathless_anchor": str(candidate)})
+                    self.assertFalse(save.call_args.kwargs["publish"])
 
     def test_confirmation_rechecks_both_champions_before_publishing(self):
         config, output = load_config("stage3_polish")
@@ -178,7 +253,8 @@ class HoldoutTests(unittest.TestCase):
                 evaluate = stack.enter_context(patch.object(evaluation, "evaluate_reports", side_effect=replay))
                 stdout = stack.enter_context(redirect_stdout(StringIO()))
                 stack.enter_context(redirect_stderr(StringIO()))
-                self.assertEqual(evaluation.main([str(candidate), "--promote", "--survival-only", "--parallel"]), 0)
+                self.assertEqual(evaluation.main([str(candidate), "--promote", "--survival-only", "--parallel",
+                                                  "--stdout-json"]), 0)
                 result = json.loads(stdout.getvalue())
                 self.assertEqual(evaluate.call_count, 6)
                 for calls, seeds in ((evaluate.call_args_list[:3], list(range(2000000, 2000010))),
@@ -198,7 +274,7 @@ class HoldoutTests(unittest.TestCase):
                     save.assert_called_once()
                     self.assertEqual(save.call_args.args[:3], (candidate, output, "best_model"))
                     self.assertTrue(save.call_args.kwargs["publish"])
-                    self.assertNotIn("decisions", json.dumps(save.call_args.kwargs["report"]))
+                    self.assertNotIn("trace", json.dumps(save.call_args.kwargs["report"]))
 
     def test_confirmation_seeds_cannot_be_used_for_selection(self):
         with redirect_stderr(StringIO()), patch.object(evaluation, "evaluate_reports") as replay:

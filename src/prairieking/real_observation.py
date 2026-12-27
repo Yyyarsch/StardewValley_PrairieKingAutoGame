@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from .state import Direction, TacticalAction
+from .state import Direction, Scene, TacticalAction
 
 SCHEMA = "prairieking.tactical.v2"
 DIRECTIONS = tuple(Direction)  # Native input protocol order.
@@ -66,7 +66,54 @@ def validate_native(raw):
                 bounded(e["price"], 0, 10000, field="shop price")
 
 
-def encode_observation(state, context):
+RESIDUAL_SIZE = OBSERVATION_SIZE + 12
+RESIDUAL_ACTIONS = ("delta_safety", "delta_aim", "delta_loot", "quadrant_steer", "use_item")
+
+
+class WallClock:
+    """Track uninterrupted edge exposure in native milliseconds on both clients."""
+    key = None
+    last = start = 0
+
+    def update(self, state):
+        if state.scene is not Scene.BATTLE or state.player is None:
+            self.key = None
+            return 0
+        x, y = state.player.box.center
+        scalars = state.native["scalars"]
+        now = scalars[12]
+        key = (state.run_key, *scalars[2:4])
+        if min(x, y, state.width - x, state.height - y) >= 160:
+            self.key = None
+            return 0
+        if key != self.key or now < self.last:
+            self.start = now
+        self.key, self.last = key, now
+        return min(2000, now - self.start)
+
+
+def pressure_features(state, wall_ms):
+    x, y = state.player.box.center
+    counts, closing = [0] * 4, [0.] * 4
+    close = 0
+    for enemy in state.enemies:
+        ex, ey = enemy.box.center
+        dx, dy = ex - x, ey - y
+        distance = math.hypot(dx, dy)
+        q = 2 * (dy >= 0) + (dx >= 0)
+        counts[q] += 1
+        close += distance < 160
+        if distance:
+            closing[q] -= (enemy.vx * dx + enemy.vy * dy) / distance
+    speed = (state.tile_size or 48) * 12
+    edge_x, edge_y = max(0, min(x, state.width - x)), max(0, min(y, state.height - y))
+    corner = max(0, 1 - edge_x / 160) * max(0, 1 - edge_y / 160)
+    return [*(min(1., n / 8) for n in counts),
+            *(max(-1., min(1., v / max(n, 1) / speed)) for n, v in zip(counts, closing)),
+            min(1., min(edge_x, edge_y) / 160), corner, min(1., wall_ms / 2000), min(1., close / 8)]
+
+
+def encode_observation(state, context, *, pressure=None):
     """Encode a GameState and the geometry from the rules that will act on it."""
     raw = state.native
     scalars, effects = raw["scalars"], raw["effects"]
@@ -107,7 +154,9 @@ def encode_observation(state, context):
     loot = [relative(p.track) + [p.remaining_ms / 15000, p.value / 5,
             1.0 if p.kind == 8 else .5 if p.strong else 0.0 if p.value else -1.0, p.reachable]
             for p in context.loot[:4]]
-    values = np.zeros(OBSERVATION_SIZE, dtype=np.float32)
+    values = np.zeros(OBSERVATION_SIZE if pressure is None else RESIDUAL_SIZE, dtype=np.float32)
+    if pressure is not None:
+        values[OBSERVATION_SIZE:] = pressure
     values[:40] = player + geometry
     for offset, width, rows in ((40, 7, enemies), (96, 5, bullets), (136, 7, loot)):
         for index, row in enumerate(rows):
@@ -119,6 +168,11 @@ def encode_observation(state, context):
     return values
 
 
-def metadata():
+def metadata(schema=7):
+    if schema == 8:
+        return {"schema": "prairieking.tactical.v3", "shape": [RESIDUAL_SIZE], "dtype": "float32",
+                "residual_actions": list(RESIDUAL_ACTIONS), "origin": "stardew-original"}
+    if schema != 7:
+        raise ValueError("Unknown tactical schema")
     return {"schema": SCHEMA, "shape": [OBSERVATION_SIZE], "dtype": "float32",
             "tactical_actions": [action.name for action in TacticalAction], "origin": "stardew-original"}

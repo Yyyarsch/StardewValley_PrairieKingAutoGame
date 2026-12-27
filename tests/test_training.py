@@ -622,7 +622,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
                 stack.enter_context(patch.object(evaluation, "evaluate", side_effect=[{**reference, **changes}, reference]))
                 save = stack.enter_context(patch("prairieking_training.train.save_model"))
                 stdout = stack.enter_context(redirect_stdout(StringIO()))
-                self.assertEqual(evaluation.main([str(candidate), "--promote", "--episodes", "10"]), 0)
+                self.assertEqual(evaluation.main([str(candidate), "--promote", "--episodes", "10", "--stdout-json"]), 0)
                 result = json.loads(stdout.getvalue())
                 self.assertEqual(freeze.call_args_list[1].args[1], predecessor_config["gamma"])
                 self.assertEqual(result["curriculum_reference"]["checkpoint"], str(champion))
@@ -694,7 +694,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
             result = evaluation.evaluate(None, config, episodes=3, seed=71)
             self.assertEqual(stdout.getvalue(), "")
             with patch.object(evaluation, "_run_evaluation", return_value=result):
-                self.assertEqual(evaluation.main([]), 0)
+                self.assertEqual(evaluation.main(["latest.zip", "--stdout-json"]), 0)
         self.assertEqual(json.loads(stdout.getvalue())["deaths"], {
             "by_stage": {"2-8": 2, "0-4": 1}, "by_cause": {"bullet": 2, "enemy_-1": 1},
             "flags": {"route": 2, "item": 2}, "failed_seeds": {"71": last}})
@@ -783,7 +783,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
                 replay = stack.enter_context(patch.object(
                     evaluation, "evaluate", side_effect=[{**baseline, "mean_lives_lost": losses}, baseline]))
                 console = stack.enter_context(redirect_stdout(StringIO()))
-                self.assertEqual(evaluation.main([str(candidate), "--promote"]), 0)
+                self.assertEqual(evaluation.main([str(candidate), "--promote", "--stdout-json"]), 0)
                 self.assertIsNone(replay.call_args_list[-1].args[0])
                 self.assertTrue(all(c.args[2] == 10 for c in replay.call_args_list))
                 self.assertIs(replay.call_args_list[0].kwargs["normalizer"], frozen)
@@ -801,8 +801,8 @@ class CheckpointRecoveryTests(unittest.TestCase):
 
     def test_checkpoint_roundtrip_restores_optimizer_and_running_statistics(self):
         import psutil
-        if psutil.virtual_memory().available < 1536 * 1024**2:
-            self.skipTest("Checkpoint serialization check needs 1536 MiB available memory")
+        if psutil.virtual_memory().available < 768 * 1024**2:
+            self.skipTest("Checkpoint serialization check needs 768 MiB available memory")
         import numpy as np
         import random
         import torch
@@ -881,7 +881,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
             evaluate = stack.enter_context(patch.object(evaluation, "evaluate",
                                             side_effect=[{**reference, "mean_lives_lost": 1.0}, reference]))
             stack.enter_context(redirect_stdout(StringIO()))
-            self.assertEqual(evaluation.main([str(candidate), "--promote"]), 0)
+            self.assertEqual(evaluation.main([str(candidate), "--promote", "--stdout-json"]), 0)
             self.assertIs(freeze.call_args_list[0].args[2], stats[candidate])
             self.assertIs(freeze.call_args_list[1].args[2], stats[incumbent])
             self.assertIs(save.call_args.kwargs["normalization"], stats[candidate])
@@ -890,7 +890,7 @@ class CheckpointRecoveryTests(unittest.TestCase):
             save.reset_mock()
             with patch("prairieking_training.train.matching_pair", return_value=False), \
                     patch("prairieking_training.export.export_actor") as export:
-                self.assertEqual(evaluation.main([str(candidate), "--promote"]), 0)
+                self.assertEqual(evaluation.main([str(candidate), "--promote", "--stdout-json"]), 0)
             save.assert_not_called()
             self.assertIs(export.call_args.args[2], documents[incumbent])
             self.assertIs(export.call_args.args[3], stats[incumbent])
@@ -1239,6 +1239,8 @@ class TacticalPolicyTests(unittest.TestCase):
             seen = desktop.decode(json.dumps(snapshot).encode(), 42, index * .05 + .001, 100 + index * .05).state
         self.assertAlmostEqual(trained.enemies[0].vx, 60)
         self.assertEqual(trained.enemies, seen.enemies)
+        self.assertEqual(trained.bullets, seen.bullets)
+        self.assertEqual((trained.bullets[0].box.width, trained.bullets[0].box.height), (12, 12))
         feature = encode_observation(trained, trainer.plan(trained).context)
         other = encode_observation(seen, RuleController().plan(seen).context)
         np.testing.assert_array_equal(feature, other)
@@ -1727,11 +1729,14 @@ class OriginalTransitionTests(unittest.TestCase):
         self.assertEqual((first["stage"], first["cause"], first["flags"]),
                          ("0-4", "bullet", ["trap", "item:9", "route", "rule"]))
         self.assertEqual(deaths, {"first": first, "by_stage": {"0-4": 1, "2-8": 1},
+                                  "by_category": {"route_blunder": 1, "freeze_or_item": 1,
+                                                  "corner_trap": 0, "center_overwhelmed": 0},
                                   "by_cause": {"bullet": 1, "enemy_-1": 1},
                                   "flags": {"trap": 1, "item": 1, "route": 1, "rule": 1},
                                   "last": "2-8 enemy_-1 (384,384)"})
         env.reset(seed=42)
-        self.assertEqual(env.episode_deaths, {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None, "last": None})
+        self.assertEqual(env.episode_deaths, {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None,
+                                              "last": None, "by_category": dict.fromkeys(deaths["by_category"], 0)})
         self.assertEqual(deaths["by_cause"], {"bullet": 1, "enemy_-1": 1})
 
     def test_death_telemetry_counts_automatic_losses_and_unknown_causes(self):

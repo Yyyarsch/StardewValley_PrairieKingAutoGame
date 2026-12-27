@@ -13,10 +13,11 @@ import zipfile
 import numpy as np
 
 from . import has_survival_selection
-from .real_observation import OBSERVATION_SIZE, encode_observation, metadata, validate_native
+from .real_observation import WallClock, encode_observation, metadata, pressure_features, validate_native
 from .state import Scene, TacticalAction
 from .policy import RulePolicy
 
+RESIDUAL_FORMAT = "prairieking.numpy_residual_v1"
 POLICY_FORMAT = "prairieking.numpy_tactical_v3"
 
 
@@ -40,8 +41,9 @@ def read_manifest(path):
     if document.get("format") in ("prairieking.numpy_actor.original.v1", "prairieking.numpy_rule_preferences.v1",
                                   "prairieking.numpy_tactical_v2"):
         raise LegacyActor("旧模型与归一化战术模型不兼容")
-    if (document.get("schema") != 3 or document.get("format") != POLICY_FORMAT
-            or document.get("observation") != metadata()):
+    residual = document.get("format") == RESIDUAL_FORMAT
+    if (document.get("schema") != (4 if residual else 3) or document.get("format") not in (POLICY_FORMAT, RESIDUAL_FORMAT)
+            or document.get("observation") != metadata(8 if residual else 7)):
         raise PolicyUnavailable("模型特征或动作版本不兼容；不能直接使用导航或其他版本模型")
     layers = document.get("layers")
     if (type(layers) is not list or not 1 <= len(layers) <= 2
@@ -92,14 +94,17 @@ class ModelPolicy:
             if (len(entries) != len(keys) or sum(item.file_size for item in entries) > 2097152
                     or {item.filename for item in entries} != {key + ".npy" for key in keys}):
                 raise PolicyUnavailable("模型权重归档结构无效")
-        dimensions = [OBSERVATION_SIZE, *self.document["layers"], len(TacticalAction)]
+        self.residual = self.document["format"] == RESIDUAL_FORMAT
+        self.wall_clock = WallClock()
+        self.size = self.document["observation"]["shape"][0]
+        dimensions = [self.size, *self.document["layers"], 5 if self.residual else len(TacticalAction)]
         self.weights = []
         with np.load(BytesIO(raw), allow_pickle=False) as arrays:
             if set(arrays.files) != keys:
                 raise PolicyUnavailable("模型参数集合不完整")
             self.obs_mean, self.obs_std = arrays["obs_mean"], arrays["obs_std"]
             clip = arrays["clip_obs"]
-            if (any(a.shape != (OBSERVATION_SIZE,) or a.dtype != np.float32 or not np.isfinite(a).all()
+            if (any(a.shape != (self.size,) or a.dtype != (np.float64 if self.residual else np.float32) or not np.isfinite(a).all()
                     for a in (self.obs_mean, self.obs_std))
                     or np.any(self.obs_std <= 0) or clip.shape != () or clip.dtype != np.float32
                     or float(clip) != self.document["clip_obs"]):
@@ -127,9 +132,9 @@ class ModelPolicy:
 
     def predict(self, observation):
         values = np.asarray(observation, dtype=np.float32)
-        if values.shape != (OBSERVATION_SIZE,) or not np.isfinite(values).all() or np.any(np.abs(values) > 1):
+        if values.shape != (self.size,) or not np.isfinite(values).all() or np.any(np.abs(values) > 1):
             raise PolicyUnavailable("推理特征不满足训练契约")
-        values = np.clip((values - self.obs_mean) / self.obs_std, -self.clip_obs, self.clip_obs)
+        values = np.clip((values - self.obs_mean) / self.obs_std, -self.clip_obs, self.clip_obs).astype(np.float32, copy=False)
         for index, (weight, bias) in enumerate(self.weights):
             # Tiny single-state matrices: avoid a BLAS thread pool in the GUI process.
             values = np.einsum("ij,j->i", weight, values, optimize=False) + bias
@@ -137,7 +142,7 @@ class ModelPolicy:
                 values = np.tanh(values)
         if not np.isfinite(values).all():
             raise PolicyUnavailable("模型输出含非有限数值")
-        return TacticalAction(int(np.argmax(values)))
+        return np.clip(values, -1, 1) if self.residual else TacticalAction(int(np.argmax(values)))
 
     def validate_state(self, state):
         try:
@@ -152,19 +157,27 @@ class ModelPolicy:
                 print(f"[草原之王] 游戏 {current}，模型来源 {expected}，状态字段已验证")
 
     def choose(self, state):
+        residual = getattr(self, "residual", False)
+        if residual:
+            wall_ms = self.wall_clock.update(state)
         if state.scene is not Scene.BATTLE or state.player is None:
             self.tactic = self.previous_time = None
-            return self.progression.choose(state, command_seconds=self.period, tactic=TacticalAction.BALANCED)
+            return self.progression.choose(state, command_seconds=self.period, tactic=None if residual else TacticalAction.BALANCED)
         self.validate_state(state)
         try:
-            decision = self.progression.plan(state, age=0.0, command_seconds=self.period)
-            if not decision.rl_effective:
+            options = {"residual": True} if residual else {}
+            decision = self.progression.plan(state, age=0.0, command_seconds=self.period, **options)
+            if (decision.residual is None if residual else not decision.rl_effective):
                 self.tactic = self.previous_time = None
-                return decision.action_for(TacticalAction.BALANCED)
+                return decision.action_for(None if residual else TacticalAction.BALANCED)
             gap = None if self.previous_time is None else state.captured_at - self.previous_time
             if self.previous_run != state.run_key or self.tactic is None or gap is None or not 0 <= gap < self.period:
-                self.tactic = self.predict(encode_observation(state, decision.context))
+                features = {"pressure": pressure_features(state, wall_ms)} if residual else {}
+                self.tactic = self.predict(encode_observation(state, decision.context, **features))
                 self.previous_run, self.previous_time = state.run_key, state.captured_at
+            if residual:
+                return self.progression.residual_action(state, decision, self.tactic, command_seconds=self.period,
+                                                        dps_aim=self.document.get("dps_aim") is True)
             if self.document.get("dps_aim") is True:
                 return self.progression.tactical_action(state, decision, self.tactic, command_seconds=self.period)
         except (ValueError, KeyError, TypeError, ArithmeticError, IndexError) as error:

@@ -1,0 +1,67 @@
+{
+  "schema": 8,
+  "task": "original-game",
+  "seed": 42,
+  "total_timesteps": 500000,
+  "n_envs": 2,
+  "n_steps": 2048,
+  "batch_size": 128,
+  "n_epochs": 4,
+  "learning_rate": 0.00015,
+  "learning_rate_end": 3e-05,
+  "gamma": 0.998,
+  "gae_lambda": 0.95,
+  "ent_coef": 0.001,
+  "net_arch": {
+    "pi": [
+      128,
+      128
+    ],
+    "vf": [
+      256,
+      256
+    ]
+  },
+  "device": "cpu",
+  "torch_threads": 2,
+  "save_freq": 40000,
+  "max_tree_rss_mb": 3072,
+  "min_available_mb": 256,
+  "output": "build/rl/autolearn_residual_v1",
+  "startup": {
+    "resume": "auto"
+  },
+  "environment": {
+    "ports": [
+      17400,
+      17401
+    ],
+    "action_repeat": 3,
+    "max_steps": 0,
+    "timeout": 30,
+    "time_cost_scale_seconds": 60,
+    "time_cost_max_multiplier": 4
+  },
+  "rewards": {
+    "victory": 80.0,
+    "pre_final_boss": 80.0,
+    "deathless_bonus": 60.0,
+    "stage_cleared": 10.0,
+    "stage_deathless_bonus": 10.0,
+    "life_lost": -16.0,
+    "game_over": -40.0,
+    "damage_dealt": 0.006,
+    "kills": 0.01,
+    "items_picked": 0.15,
+    "missed_items": 0.0,
+    "coin_value": 0.08,
+    "missed_coin_value": 0.0,
+    "items_used": 0.0,
+    "seconds": -0.015,
+    "stage_loot_bonus": 0.5,
+    "stage_speed_bonus": 0.3,
+    "stage_dps_bonus": 0.15,
+    "clear_polish_bonus": 3.0
+  },
+  "kl_coef": 0.005
+}

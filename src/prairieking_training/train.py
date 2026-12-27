@@ -24,11 +24,12 @@ TOTAL_STAGES = 13  # The original campaign reports global whichWave values 0 thr
 TRAIN_LOG = "train.log"
 EARLY_STOP = "early_stop.json"
 MAX_NAVIGATION_RETRIES = 3
+RESIDUAL_REFINEMENT_LR = 2e-5
 MIN_TIMESTEPS, MAX_TIMESTEPS = 10000, 10000000
 ARCHIVE_RETENTION_STEPS = 500000
 CHECKPOINT_SCHEMA = 4
 OPERATIONAL_SETTINGS = frozenset(("total_timesteps", "save_freq", "min_available_mb", "max_tree_rss_mb"))
-CONFIG_PROFILES = ("real_game", "stage1_clear", "stage2_deathless", "stage3_polish")
+CONFIG_PROFILES = ("real_game", "stage1_clear", "stage2_deathless", "stage3_polish", "residual")
 
 
 def prepend_worker_pythonpath():
@@ -45,14 +46,14 @@ def load_config(value="real_game"):
     if not path.is_file():
         raise ValueError("Only original-game training is supported. Old simulated profiles were removed.")
     config = json.loads(path.read_text(encoding="utf-8"))
-    if config.get("schema") != 7 or config.get("task") != "original-game":
-        raise ValueError("Expected tactical config schema 7; upload the entire latest src directory")
+    if config.get("schema") not in (7, 8) or config.get("task") != "original-game":
+        raise ValueError("Expected tactical config schema 7 or 8; upload the entire latest src directory")
     if "session_episodes" in config:
-        raise ValueError("Schema 7 uses total_timesteps")
+        raise ValueError("Use total_timesteps")
     limits = {"seed": (0, 100000), "total_timesteps": (MIN_TIMESTEPS, MAX_TIMESTEPS), "n_envs": (1, 4),
         "n_steps": (16, 2048), "batch_size": (8, 256), "n_epochs": (1, 8),
         "torch_threads": (1, 4), "save_freq": (10000, 1000000),
-        "max_tree_rss_mb": (256, 8192), "min_available_mb": (512, 8192)}
+        "max_tree_rss_mb": (256, 8192), "min_available_mb": (256, 8192)}
     for key, (low, high) in limits.items():
         if type(config.get(key)) is not int or not low <= config[key] <= high:
             raise ValueError(f"Invalid bounded training setting: {key}")
@@ -107,6 +108,12 @@ def load_config(value="real_game"):
     model_root = (PROJECT / "build/rl").resolve()
     if not output.is_relative_to(model_root):
         raise ValueError("Outputs must stay under this project's build/rl")
+    if config["schema"] == 8:
+        if (output != model_root / "autolearn_residual_v1" or type(config.get("kl_coef")) not in (int, float)
+                or not 0 < config["kl_coef"] <= 1):
+            raise ValueError("Schema 8 requires its isolated output and a positive bounded kl_coef")
+    elif output == model_root / "autolearn_residual_v1":
+        raise ValueError("Reserved schema 8 output")
     return config, output
 
 
@@ -201,7 +208,8 @@ def reward_contract(config):
 def contract(config):
     from prairieking_training.normalization import CLIP_OBS, CLIP_REWARD, EPSILON
     return {"origin": "stardew-original", "engine": config["engine"],
-        "control": "tactical-macro-step-v3", "progression": "continuous-full-rollout-v1",
+        **({"control": "guided-residual-v1", "kl_coef": config["kl_coef"]} if config.get("schema") == 8
+           else {"control": "tactical-macro-step-v3"}), "progression": "continuous-full-rollout-v1",
         "normalization": {"clip_obs": CLIP_OBS, "clip_reward": CLIP_REWARD, "epsilon": EPSILON},
         "rewards": reward_contract(config),
         **{key: config[key] for key in ("n_steps", "n_envs", "batch_size", "n_epochs",
@@ -212,6 +220,26 @@ def contract(config):
 
 def linear_schedule(start, end):
     return lambda remaining: end + (start - end) * max(0.0, min(1.0, remaining))
+
+
+def residual_settings(config, args, resumed):
+    """Round-local overrides. Keep the base contract and evaluation rewards identical."""
+    previous = (resumed or {}).get("residual_run", {}) if args.resume == "latest" else {}
+    phase = args.phase or previous.get("phase", "clear")
+    if previous.get("phase", "clear") != phase:
+        previous = {}
+    kl = args.kl_coef if args.kl_coef is not None else previous.get(
+        "kl_coef", config["kl_coef"] if phase == "clear" else .03)
+    floor = args.min_action_std if args.min_action_std is not None else previous.get(
+        "min_action_std", 0. if phase == "clear" else .18)
+    rewards = {}
+    if phase != "clear":
+        rewards.update(first_life_lost_penalty=-12., deathless_bonus=120., stage_deathless_bonus=20.,
+                       game_over=-80., pre_final_boss=100., victory=100.)
+    if phase == "polish":
+        for key in ("stage_dps_bonus", "stage_speed_bonus", "stage_loot_bonus"):
+            rewards[key] = min(20., config["rewards"][key] * 1.5)
+    return {"kl_coef": kl, "min_action_std": floor, "phase": phase, "reward_overrides": rewards}
 
 
 def apply_lr_cap(model, schedule, requested):
@@ -239,7 +267,7 @@ def read_bundle(path, config=None):
     path = Path(path).resolve()
     document = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     if (document.get("schema") != CHECKPOINT_SCHEMA or document.get("origin") != "stardew-original"
-            or document.get("observation") != metadata()
+            or document.get("observation") != metadata(document["config"].get("schema", 7))
             or hashlib.sha256(path.read_bytes()).hexdigest() != document.get("sha256")):
         raise ValueError("Expected a matching normalized tactical PPO checkpoint and JSON")
     # Early schema-7 manifests recorded these budgets as contract fields.
@@ -257,6 +285,9 @@ def load_verified_model(path, document, **kwargs):
     data = Path(path).read_bytes()
     if hashlib.sha256(data).hexdigest() != document["sha256"]:
         raise ValueError("Checkpoint changed after validation")
+    if document["config"].get("schema") == 8:
+        from prairieking_training.guided import GuidedPPO
+        return GuidedPPO.load(BytesIO(data), device="cpu", **kwargs)
     return PPO.load(BytesIO(data), device="cpu", **kwargs)
 
 
@@ -267,6 +298,8 @@ def read_transfer_source(path, config):
 
     document = read_bundle(path)
     source = document["config"]
+    if 8 in (source.get("schema"), config.get("schema")):
+        raise ValueError("Residual training starts from the rules or resumes its own checkpoint")
     if source["engine"] != config["engine"]:
         raise ValueError("--init-from requires the same original game version and hash")
     if source["net_arch"]["pi"] != config["net_arch"]["pi"]:
@@ -301,7 +334,12 @@ def verify_checkpoint(archive, model):
     python_rng, numpy_rng = random.getstate(), np.random.get_state()
     try:
         with torch.random.fork_rng(devices=[]):
-            restored = PPO.load(str(archive), device="cpu")
+            cls = type(model) if "reference" in vars(model) else PPO
+            restored = cls.load(str(archive), device="cpu")
+            if "reference" in vars(model) and any(
+                    not torch.equal(value, restored.reference.state_dict()[name])
+                    for name, value in model.reference.state_dict().items()):
+                raise ValueError("Reloaded reference actor changed")
             check_model_finite(restored)
             cap = vars(model).get("lr_cap")
             if cap is not None and (vars(restored).get("lr_cap") != cap or restored.lr_schedule(1.0) > cap
@@ -354,6 +392,42 @@ def copy_checkpoint(source, archive):
     commit_checkpoint(archive)
 
 
+def ensure_phase_anchors(champion):
+    """Preserve the first verified winner at each boundary, including its embedded stats."""
+    document = read_bundle(champion)
+    report = document["evaluation"]
+    phase = report.get("phase", "clear")
+    if phase == "clear":
+        return report
+    from prairieking_training.evaluate import verified_phase
+    if verified_phase(report["metrics"], report["confirmation"]) != phase:
+        raise ValueError("Champion does not satisfy its recorded phase")
+    names = ("clear_anchor", "deathless_anchor") if phase == "polish" else ("clear_anchor",)
+    for name in names:
+        source = report.get("anchors", {}).get(name)
+        if not source:
+            raise ValueError(f"Missing provenance for {name}")
+        path = resolve_checkpoint(champion.parent, name)
+        if path is None:
+            if source != report["candidate_sha256"] or report["phase_start"] != document["num_timesteps"]:
+                raise ValueError(f"Missing original {name}; restore its verified pair")
+            path = champion.with_name(name + ".zip")
+            copy_checkpoint(champion, path)
+        elif path.name == name + ".pending.zip":
+            path = champion.with_name(name + ".zip")
+            commit_checkpoint(path)
+        anchor = read_bundle(path, document["config"])
+        proof = anchor["evaluation"]
+        if (proof.get("candidate_sha256") != source
+                or verified_phase(proof["metrics"], proof["confirmation"]) != proof["phase"]
+                or proof["phase"] not in (("polish",) if name == "deathless_anchor" else ("deathless", "polish"))):
+            raise ValueError(f"Invalid {name} checkpoint")
+        for file in (path, path.with_suffix(".json")):
+            if file.stat().st_mode & 0o222:
+                file.chmod(0o444)
+    return report
+
+
 def prune_archived_checkpoints(output, current_steps, retention_steps=ARCHIVE_RETENTION_STEPS):
     """Remove archived runs/*/step_*.zip older than current_steps - retention_steps."""
     cutoff = current_steps - retention_steps
@@ -397,8 +471,17 @@ def prune_archived_checkpoints(output, current_steps, retention_steps=ARCHIVE_RE
 
 def record_episode(output, report):
     entry = {"recorded_at": datetime.now(timezone.utc).isoformat(), **report}
+    deaths = report["metrics"].get("deaths")
+    if deaths and "by_category" in deaths:
+        from prairieking_training.env import DEATH_CATEGORIES
+        entry["death_cat"] = [deaths["by_category"][key] for key in DEATH_CATEGORIES]
+        compact = {k: v for k, v in deaths.items() if k != "by_category"}
+        if compact.get("first"):
+            compact["first"] = {k: v for k, v in compact["first"].items() if k != "trace"}
+        entry["metrics"] = {**report["metrics"], "deaths": compact}
     with (output / "episodes.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry, allow_nan=False) + "\n")
+    return entry
 
 
 def save_model(model, output, name, config, *, normalization, report=None, publish=False):
@@ -417,7 +500,7 @@ def save_model(model, output, name, config, *, normalization, report=None, publi
     with ZipFile(staging, "a") as model_zip:
         model_zip.writestr(MEMBER, stats_data)
     validation = verify_checkpoint(staging, model)
-    document = {"schema": CHECKPOINT_SCHEMA, "origin": "stardew-original", "observation": metadata(),
+    document = {"schema": CHECKPOINT_SCHEMA, "origin": "stardew-original", "observation": metadata(config.get("schema", 7)),
         "config": config, "training_contract": contract(config), "num_timesteps": model.num_timesteps,
         "ppo_updates": model._n_updates, "normalization": stats_manifest,
         "sha256": hashlib.sha256(staging.read_bytes()).hexdigest(), "evaluation": report,
@@ -428,6 +511,8 @@ def save_model(model, output, name, config, *, normalization, report=None, publi
     if vars(model).get("lr_cap") is not None:
         document["lr_cap"] = model.lr_cap
         document["optimizer_learning_rate"] = min(g["lr"] for g in model.policy.optimizer.param_groups)
+    if "residual_run" in vars(model):
+        document["residual_run"] = model.residual_run
     staging.with_suffix(".json").write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
     commit_checkpoint(artifact)
     print(f"[RL saved] {artifact} + {name}.json; steps={model.num_timesteps}; PPO_updates={model._n_updates}", flush=True)
@@ -468,6 +553,9 @@ def main(argv=None, *, write_log=False):
                              "including when the worker count changes")
     parser.add_argument("--timesteps", type=int, help="Override the cumulative target for policy transitions")
     parser.add_argument("--lr-cap", type=float, help="Limit the learning rate without raising a restored rate")
+    parser.add_argument("--kl-coef", type=float, help="Residual reference KL penalty for this round")
+    parser.add_argument("--min-action-std", type=float, help="Residual Gaussian exploration floor")
+    parser.add_argument("--phase", choices=("clear", "deathless", "polish"))
     args = parser.parse_args(argv)
     if args.lr_cap is not None and not 0 < args.lr_cap < math.inf:
         parser.error("--lr-cap must be a positive finite number")
@@ -475,6 +563,12 @@ def main(argv=None, *, write_log=False):
         config, output = load_config(args.config)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
+    if args.kl_coef is not None and not 0 < args.kl_coef <= 1:
+        parser.error("--kl-coef must be in (0, 1]")
+    if args.min_action_std is not None and not 0 < args.min_action_std <= 1:
+        parser.error("--min-action-std must be in (0, 1]")
+    if config.get("schema") != 8 and (args.kl_coef is not None or args.min_action_std is not None or args.phase):
+        parser.error("KL, exploration and curriculum overrides require schema 8")
     if not write_log:
         return run_training(args, config, output, parser)
 
@@ -523,7 +617,7 @@ def make_vector(config, engines, guard):
         from prairieking_training.workers import RecoverableSubprocVecEnv, TrainingWorkerEnv as env_class
     factories = [partial(env_class, config["environment"], config["rewards"], index,
                          check_resources=guard.check if single else None, gamma=config["gamma"],
-                         expected_engine=engine)
+                         expected_engine=engine, schema=config.get("schema", 7))
                  for index, engine in enumerate(engines)]
     if single:
         return DummyVecEnv(factories)
@@ -561,6 +655,8 @@ def training_start(output, requested, init_path):
 
 
 def run_training(args, config, output, parser):
+    if config.get("schema") == 8 and args.init_from is not None:
+        parser.error("Residual runs start from the rule baseline or resume their own checkpoint")
     target = config["total_timesteps"] if args.timesteps is None else args.timesteps
     if not MIN_TIMESTEPS <= target <= MAX_TIMESTEPS:
         parser.error(f"--timesteps must be between {MIN_TIMESTEPS} and {MAX_TIMESTEPS}")
@@ -596,6 +692,16 @@ def run_training(args, config, output, parser):
         return 2
     print("[RL memory] " + guard.describe(), flush=True)
 
+    residual = config.get("schema") == 8
+    if residual:
+        from prairieking_training.guided import GuidedPPO
+        anchor_path = resolve_selected_model(output)
+        anchor_doc = read_bundle(anchor_path, config) if anchor_path else None
+        phase = (anchor_doc or {}).get("evaluation", {}).get("phase", "clear")
+        if args.phase and args.phase != phase:
+            parser.error("Residual phase does not match the verified champion")
+        args.phase = phase
+        settings = residual_settings(config, args, resumed)
     start_steps = resumed["num_timesteps"] if resumed else 0
     rollout_size = config["n_steps"] * config["n_envs"]
     if start_steps >= target:
@@ -604,6 +710,11 @@ def run_training(args, config, output, parser):
     stop_steps = start_steps + ((target - start_steps + rollout_size - 1) // rollout_size) * rollout_size
     output.mkdir(parents=True, exist_ok=True)
     schedule = linear_schedule(config["learning_rate"], config["learning_rate_end"])
+    if residual:
+        # SB3's remaining fraction uses the current round's cumulative target.
+        # Keep one decay horizon across short evaluation rounds.
+        fraction = stop_steps / config["total_timesteps"]
+        schedule = lambda remaining, decay=schedule: decay(1 - (1 - remaining) * fraction)
     run_dir = output / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     seed = random.Random(f"{config['seed']}:{run_dir.name}").randrange(2**31)
     print(f"[RL task] original game; envs={config['n_envs']}; rollout={rollout_size}; "
@@ -648,8 +759,9 @@ def run_training(args, config, output, parser):
             self.retries = 0
             throughput = rollout_size / max(1e-9, time.perf_counter() - self.rollout_started)
             diagnostics = {key: round(float(value), 6) for key, value in training_logger.name_to_value.items()
-                           if key in ("train/approx_kl", "train/clip_fraction", "train/learning_rate",
-                                      "train/entropy_loss", "train/explained_variance")}
+                           if key.startswith("train/action_") or key in (
+                               "train/reference_kl", "train/approx_kl", "train/clip_fraction", "train/learning_rate",
+                               "train/entropy_loss", "train/explained_variance")}
             print(f"[RL update] steps={self.steps}; steps_per_second={throughput:.1f}; "
                   f"PPO_updates={self.updates}; episodes={self.completed_episodes}; "
                   f"diagnostics={diagnostics}; {guard.describe()}", flush=True)
@@ -662,10 +774,15 @@ def run_training(args, config, output, parser):
         def _on_rollout_start(self):
             # SB3 calls this hook after training the previous complete buffer.
             self.commit_update()
+            if residual:
+                self.raw_obs = normalizer.get_original_obs()
             self.rollout_started = time.perf_counter()
             guard.check()
 
         def _on_step(self):
+            if residual:
+                model.rollout_buffer.record(self.locals["infos"], self.raw_obs, normalizer)
+                self.raw_obs = normalizer.get_original_obs()
             now = time.monotonic()
             log_inputs = now - self.last_input_log >= 5
             for worker, info in enumerate(self.locals["infos"]):
@@ -682,11 +799,12 @@ def run_training(args, config, output, parser):
                     raise RuntimeError("Unexpected original-game terminal outcome")
                 self.completed_episodes += 1
                 progress = episode_progress(metrics)
-                record_episode(output, {"run": run_dir.name, "worker": worker, "seed": seed,
+                entry = record_episode(output, {"run": run_dir.name, "worker": worker, "seed": seed,
                     "episode": self.completed_episodes, "sampled_at_step": self.num_timesteps,
                     "progress": progress, "metrics": metrics})
                 print(f"[RL episode] episode={self.completed_episodes}; worker={worker}; "
-                      f"step={self.num_timesteps}; progress={progress}; metrics={metrics}", flush=True)
+                      f"step={self.num_timesteps}; progress={progress}; death_cat={entry.get('death_cat')}; "
+                      f"metrics={entry['metrics']}", flush=True)
             if log_inputs:
                 self.last_input_log = now
             guard.check()
@@ -704,17 +822,20 @@ def run_training(args, config, output, parser):
     raw_vector = normalizer = model = callback = None
     status = "failed"
     try:
-        raw_vector = make_vector(config, engines, guard)
+        sampling_config = config
+        if residual and settings["reward_overrides"]:
+            sampling_config = {**config, "rewards": {**config["rewards"], **settings["reward_overrides"]}}
+        raw_vector = make_vector(sampling_config, engines, guard)
         guard.check(force=True)
         normalizer = make_normalizer(raw_vector, config["gamma"], stats)
         if resumed:
             model = load_verified_model(resume, resumed, env=normalizer, learning_rate=schedule)
             if model.num_timesteps != start_steps or model._n_updates != resumed["ppo_updates"]:
                 raise ValueError("Resumed PPO counters differ from the manifest")
-            model.set_random_seed(seed)
             copy_checkpoint(resume, run_dir / "start.zip")
         else:
-            model = PPO("MlpPolicy", normalizer, n_steps=config["n_steps"], batch_size=config["batch_size"],
+            trainer = GuidedPPO if residual else PPO
+            model = trainer("MlpPolicy", normalizer, n_steps=config["n_steps"], batch_size=config["batch_size"],
                         n_epochs=config["n_epochs"], learning_rate=schedule, gamma=config["gamma"],
                         gae_lambda=config["gae_lambda"], ent_coef=config["ent_coef"],
                         policy_kwargs={"net_arch": config["net_arch"]}, seed=seed, device="cpu", verbose=0)
@@ -727,14 +848,37 @@ def run_training(args, config, output, parser):
                 copy_checkpoint(init_path, run_dir / "start.zip")
                 print(f"[RL transfer] initialized actor + obs stats from {init_path} "
                       f"(steps={source_bundle['num_timesteps']})", flush=True)
-            else:
+            elif not residual:
                 with torch.no_grad():
                     bias = model.policy.action_net.bias
                     bias[TacticalAction.BALANCED] = 0.6
                     for tactic in TacticalAction:
                         if tactic.use_now:
                             bias[tactic] = -0.3
-        apply_lr_cap(model, schedule, args.lr_cap)
+        lr_cap = args.lr_cap
+        if residual:
+            if resolve_selected_model(output) != anchor_path or (anchor_path and
+                    read_bundle(anchor_path, config)["sha256"] != anchor_doc["sha256"]):
+                raise ValueError("Champion changed during initialization")
+            if anchor_path:
+                if lr_cap is None:
+                    lr_cap = RESIDUAL_REFINEMENT_LR
+                champion = load_verified_model(anchor_path, anchor_doc)
+                model.anchor(champion, read_stats(anchor_path, anchor_doc))
+                del champion
+                print(f"[RL anchor] champion={anchor_doc['sha256']}", flush=True)
+            else:
+                print("[RL anchor] initial residual actor", flush=True)
+            model.kl_coef = settings["kl_coef"]
+            model.min_action_std = settings["min_action_std"]
+            model.enforce_exploration_floor()
+            model.residual_run = {**settings, "seed": seed, "target": target,
+                                  "anchor_sha256": anchor_doc["sha256"] if anchor_path else None}
+            print(f"[RL residual] {model.residual_run}", flush=True)
+        # Loading a second SB3 model for the KL anchor also restores its global RNG seed.
+        if resumed or residual:
+            model.set_random_seed(seed)
+        apply_lr_cap(model, schedule, lr_cap)
         training_logger = configure(str(output), format_strings=[])
         model.set_logger(training_logger)
         callback = Progress()

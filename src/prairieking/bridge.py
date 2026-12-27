@@ -247,7 +247,7 @@ class Decoder:
             state = GameState(sequence, captured_at, width, height,
                               Scene.EXIT if destination else Scene.BATTLE if battle else Scene.BLOCKED, player,
                               entities("enemies", "enemy", tile),
-                              entities("enemy_bullets", "bullet", max(2, tile / 6)), obstacles,
+                              entities("enemy_bullets", "bullet", max(2, tile / 4)), obstacles,
                               1.0 if battle or destination else 0.0, entities("pickups", "coin", tile),
                               destination, exit_direction, tile, combat, shot_obstacles, (pid, instance, encounter),
                               native=native)

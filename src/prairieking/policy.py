@@ -3,6 +3,7 @@
 import math
 import time
 from dataclasses import replace
+from itertools import product
 
 from .state import Action, Box, Direction, Pickup, RuleParams, Scene, TacticalAction, TacticalContext, TacticalDecision, Track
 from .navigation import (BULLET_WARNING, SHOP_CONTACT, ShopDecision, boss_position_cost, can_hit_from, closest_distance,
@@ -60,7 +61,7 @@ def _bullet_sweep(bullets, vx, vy, motion_time):
                 continue
             ttc = start + contact_time(rx, ry, dx, dy, bounds, duration)
             gap = closest_distance(rx, ry, dx, dy, duration) - radius
-            full_gap = min(full_gap, gap)
+            full_gap = min(full_gap, gap, 0.0 if ttc <= BULLET_HORIZON else math.inf)
             if start < BULLET_DODGE:
                 if end > BULLET_DODGE:
                     gap = closest_distance(rx, ry, dx, dy, BULLET_DODGE - start) - radius
@@ -98,7 +99,6 @@ class RulePolicy:
         self.escape_steps = 0
         self.last_move = Direction.STOP
         self.blocked_firing_goals = set()
-        self.deferred_goals = {}
         self.firing_route_cells = set()
         self.goal_closest = math.inf
         self.goal_stalled = 0
@@ -184,12 +184,7 @@ class RulePolicy:
     def choose(self, state, *, age=None, command_seconds=.05, tactic=None):
         return self.plan(state, age=age, command_seconds=command_seconds).action_for(tactic)
 
-    def _defer_firing_goal(self, now):
-        self.deferred_goals[self.firing_goal] = now + .5
-        self.firing_goal = None
-        self.next_firing_search = now + BOSS_REPLAN_INTERVAL
-
-    def _distant_route(self, state, clearance, route_metrics):
+    def _distant_route(self, state, clearance, command_seconds, geometry):
         position = state.player.box.center
         tile = state.tile_size
         if self.distant_goal is not None:
@@ -202,7 +197,9 @@ class RulePolicy:
         def route_to(goal):
             route = exit_action(replace(state, destination=goal, exit_direction=Direction.STOP),
                                 clearance=clearance)
-            return route if route_metrics(route.move) is not None else None
+            metrics = geometry(route.move, command_seconds)
+            return (route if route.move is not Direction.STOP and metrics is not None
+                    and metrics[0] > 0 and metrics[4] > 0 else None)
 
         if self.distant_goal is not None:
             return route_to(self.distant_goal)
@@ -225,9 +222,13 @@ class RulePolicy:
     def tactical_action(self, state, decision, tactic, *, command_seconds):
         """Refine a selected PPO shot without changing which frames require a decision."""
         action = decision.action_for(tactic)
+        if tactic is None or tactic.movement_mode is not TacticalAction.AGGRESSIVE_AIM:
+            return action
+        return self._refine_aim(state, decision, action, command_seconds)
+
+    def _refine_aim(self, state, decision, action, command_seconds):
         context = decision.context
-        if (tactic is None or tactic.movement_mode is not TacticalAction.AGGRESSIVE_AIM
-                or not context.attack_mode or not context.clear_hit or action.aim is Direction.STOP
+        if (not context.attack_mode or not context.clear_hit or action.aim is Direction.STOP
                 or state.combat is None or state.combat.shot_wait > command_seconds
                 or sum(gap > 0 for gap in context.clearance) <= 1
                 or all(other.move is action.move for other in decision.actions)):
@@ -260,7 +261,21 @@ class RulePolicy:
             return action
         return replace(action, aim=best.direction, aim_target_id=best.target.identifier)
 
-    def plan(self, state, *, age=None, command_seconds=.05):
+    def residual_action(self, state, decision, vector, *, command_seconds, dps_aim):
+        baseline = decision.action_for(None)
+        if vector is None or decision.residual is None:
+            return baseline
+        values = tuple(map(float, vector))
+        if len(values) != 5 or not all(-1 <= v <= 1 for v in values):
+            raise ValueError("Expected five bounded residual controls")
+        if not any(values):
+            return baseline
+        action = decision.residual(values)
+        if dps_aim and values[1] > .5:
+            return self._refine_aim(state, decision, action, command_seconds)
+        return action
+
+    def plan(self, state, *, age=None, command_seconds=.05, residual=False):
         if not math.isfinite(command_seconds) or not 0 < command_seconds <= .2:
             raise ValueError("Native command duration must be between 0 and 200ms")
         clearing = state.scene is Scene.EXIT
@@ -275,14 +290,26 @@ class RulePolicy:
             return TacticalDecision((Action(reason="waiting for a unique player and battle anchor"),))
         player = state.player
         x, y = player.box.center
+        tile = state.tile_size or max(player.box.width, player.box.height)
         threats = state.enemies + state.bullets
         native = state.native if type(state.native) is dict else {}
         held = native.get("held_item", -1)
         loot = self._rank_loot(state, native)
-        hold_target = next((p.track for p in loot if clearing or
+        hold_pickup = next((p for p in loot if clearing or
                             p.reachable and (p.value or p.kind == 8 or held < 2)), None)
-        loot_target = next((p.track for p in loot if p.reachable), None)
+        loot_pickup = next((p for p in loot if p.reachable), None)
+        hold_target = hold_pickup.track if hold_pickup is not None else None
+        loot_target = loot_pickup.track if loot_pickup is not None else None
         can_use = not clearing and self._can_use_item(native)
+        vulnerable = can_use and native["scalars"][10] <= 0
+        combat_buff = bool(state.enemies) and (
+            can_use and held in (2, 3, 5, 6, 7)
+            or vulnerable and (held == 10 or held == 4 and len(state.enemies) >= 3)
+        )
+        swap_kinds = (2, 3, 4, 7, 9, 10) if len(state.enemies) >= 2 else (4, 9, 10)
+        swap_pickup = (next((p for p in loot if p.reachable and p.kind in swap_kinds
+                             and math.dist((x, y), p.track.box.center) <= 3 * tile), None)
+                       if not clearing and bool(state.enemies) and can_use and held >= 2 and not combat_buff else None)
         if clearing:
             self.target_id = None
             if hold_target is None:
@@ -294,7 +321,6 @@ class RulePolicy:
                 return TacticalDecision((action,), TacticalContext(loot=loot))
             # Progression rewards can change rooms on contact. Collect ordinary
             # drops first, without crossing one on the way to another pickup.
-            tile = state.tile_size or max(player.box.width, player.box.height)
             progression = tuple(Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile)
                                 for p in native.get("pickups", ()) if p.get("kind") in (-1, -2, -3))
             state = replace(state, obstacles=state.obstacles + progression)
@@ -312,7 +338,6 @@ class RulePolicy:
         if damage_or_kill:
             self.idle_decisions = self.escape_steps = 0
             self.blocked_firing_goals.clear()
-            self.deferred_goals.clear()
             self.goal_stalled = 0
             self.distant_goal = None
             self.distant_index = 0
@@ -384,7 +409,11 @@ class RulePolicy:
         min_x, max_x = min(x, margin_x), max(x, state.width - margin_x)
         min_y, max_y = min(y, margin_y), max(y, state.height - margin_y)
 
-        def geometry(direction, motion_time, *, escape=False):
+        stop_bullet_short, stop_bullet_full = (
+            _bullet_sweep(bullets, 0.0, 0.0, 0.0) if bullets else (math.inf, math.inf)
+        )
+
+        def geometry(direction, motion_time, *, allow_tight=False):
             dx, dy = direction.unit
             if state.combat is not None:
                 speed = state.combat.move_speed if 0 in direction.value else state.combat.diagonal_speed * math.sqrt(2)
@@ -414,11 +443,17 @@ class RulePolicy:
                         future_clearance = min(future_clearance, gap)
             vx, vy = dx * speed, dy * speed
             short_gap, bullet_gap = _bullet_sweep(bullets, vx, vy, motion_time)
+            if bullets and direction is not Direction.STOP and motion_time > command_seconds:
+                step_short, step_full = _bullet_sweep(bullets, vx, vy, command_seconds)
+                if stop_bullet_short > 0 and step_short <= 0:
+                    short_gap = min(short_gap, step_short)
+                if stop_bullet_full > 0 and step_full <= 0:
+                    bullet_gap = min(bullet_gap, step_full)
             clearance = min(clearance, short_gap)
             future_clearance = min(future_clearance, bullet_gap)
             endpoint_x = x + vx * motion_time
             endpoint_y = y + vy * motion_time
-            if not escape and attack_mode and clearance <= player.box.radius:
+            if attack_mode and not allow_tight and clearance <= player.box.radius:
                 return None
             return clearance, future_clearance, endpoint_x, endpoint_y, bullet_gap
 
@@ -427,7 +462,6 @@ class RulePolicy:
             bx, by = target.box.center
             boss_center = bx + target.vx * self.horizon, by + target.vy * self.horizon
         crowded = len(state.enemies) >= 3
-        edge_pressure = crowded and min(x, y, state.width - x, state.height - y) < 160
         projected = [(e.box.center[0] + e.vx * .6, e.box.center[1] + e.vy * .6,
                       player.box.radius + e.box.radius) for e in state.enemies]
         space_cache = {}
@@ -449,11 +483,21 @@ class RulePolicy:
                             - max(0.0, 96 - bullet_gap) * params.bullet_gap_weight)
             if crowded:
                 safety_score += min(edge, 144) * params.swarm_edge_weight - centre * params.swarm_center_weight
-                if edge_pressure:
-                    safety_score += .45 * min(edge, 160) - .15 * centre
             return safety_score, edge, centre
 
-        def score(metrics, mode, pursuit):
+        def balanced_loot_weight(pickup, dist):
+            if pickup is None:
+                return .55
+            if pickup.kind == 8:
+                return 1.8
+            if pickup.strong or pickup.value == 5 or pickup.remaining_ms <= 2500:
+                return 1.15
+            near_limit = 1.5 * tile if crowded else 2.5 * tile
+            if dist <= near_limit:
+                return 1.0
+            return .55
+
+        def score(metrics, mode, pursuit, delta=None, pursuit_pickup=None):
             if metrics is None:
                 return -math.inf
             clearance, _, endpoint_x, endpoint_y, bullet_gap = metrics
@@ -464,8 +508,28 @@ class RulePolicy:
             cost = boss_position_cost(state, endpoint_x, endpoint_y, boss_center) if boss and attack_mode else 0
             if mode is TacticalAction.KITE_CENTER:
                 return safety_score + min(edge, 144) * .35 - centre * .50 - cost * .8
+            steer = 0.
+            if delta is not None:
+                safety_score *= math.exp(.7 * delta[0])
+                if delta[0] > 0:
+                    steer = delta[0] * (.40 * min(edge, 180) - .18 * centre)
+                if delta[3]:
+                    dx, dy = endpoint_x - x, endpoint_y - y
+                    q = 2 * (dy >= 0) + (dx >= 0)
+                    rx, ry = x - state.width / 2, y - state.height / 2
+                    length = math.hypot(rx, ry) * math.hypot(dx, dy)
+                    if length:
+                        tangent_unit = (rx * dy - ry * dx) / length
+                        steer += 45 * delta[3] * tangent_unit / (1 + .2 * quadrants[q])
+            loot_scale = 1. if delta is None else (0. if delta[2] < -.7 and not urgent else math.exp(.8 * delta[2]))
             if not attack_mode:
-                return safety_score
+                value = safety_score + steer
+                if (mode is TacticalAction.BALANCED and retreat_loot and clearance >= min_loot_clearance
+                        and bullet_gap > bullet_margin):
+                    gain = pickup_distance - math.dist((endpoint_x, endpoint_y), battle_target.box.center)
+                    bonus = params.balanced_near_loot * (1.5 if high_value_loot else 1.)
+                    value += bonus * max(0, gain) * loot_scale
+                return value
             if metrics not in alignment:
                 alignment[metrics] = alignment_error(state, selected, (endpoint_x - x, endpoint_y - y), age) if selected else 0.0
             if mode is TacticalAction.AGGRESSIVE_AIM:
@@ -473,16 +537,20 @@ class RulePolicy:
             elif mode is TacticalAction.PRIORITY_LOOT:
                 aim_weight, loot_weight = .5, 2.0
             else:
-                aim_weight, loot_weight = .9, .55
-            safety_weight = .45 if edge_pressure else .28 if crowded else .15
-            value = safety_score * safety_weight - alignment[metrics] * aim_weight - cost * 1.25
+                aim_weight = .9
+                loot_weight = balanced_loot_weight(pursuit_pickup, pickup_distance)
+            safety_weight = .22 if crowded else .15
+            if delta is not None:
+                aim_weight *= math.exp(.7 * delta[1])
+            value = safety_score * safety_weight - alignment[metrics] * aim_weight - cost * 1.25 + steer
             if loot_safe and pursuit is not None:
-                value -= math.dist((endpoint_x, endpoint_y), pursuit.box.center) * loot_weight
+                value -= math.dist((endpoint_x, endpoint_y), pursuit.box.center) * loot_weight * loot_scale
             elif (mode is TacticalAction.BALANCED and incidental and clearance >= min_loot_clearance
                   and bullet_gap > bullet_margin):
                 # Reward only actual progress, never penalize an otherwise safer retreat.
-                gain = pickup_distance - math.dist((endpoint_x, endpoint_y), hold_target.box.center)
-                value += params.balanced_near_loot * max(0, gain)
+                gain = pickup_distance - math.dist((endpoint_x, endpoint_y), battle_target.box.center)
+                bonus = params.balanced_near_loot * (1.5 if high_value_loot else 1.)
+                value += bonus * max(0, gain) * loot_scale
             return value
 
         positions = {direction: geometry(direction, self.horizon) for direction in Direction}
@@ -493,11 +561,27 @@ class RulePolicy:
         stop_metrics = positions[Direction.STOP]
         loot_safe = (attack_mode and enemy_distance > 3 * player.box.radius
                      and stop_metrics is not None and stop_metrics[4] > 2.5 * player.box.radius)
+        battle_pickup = hold_pickup
+        swap_use = False
+        if not clearing and threats:
+            if combat_buff and loot_pickup is not None:
+                battle_pickup = loot_pickup
+            elif loot_safe and swap_pickup is not None and (hold_pickup is None or hold_pickup.kind != 8):
+                battle_pickup = swap_pickup
+                swap_use = math.dist(position, swap_pickup.track.box.center) <= 1.5 * tile
+        battle_target = battle_pickup.track if battle_pickup is not None else None
+        high_value_loot = battle_pickup is not None and (
+            battle_pickup.kind == 8 or battle_pickup.strong or battle_pickup.value == 5
+        )
         bullet_margin = 1.5 * player.box.radius
-        pickup_distance = math.dist(position, hold_target.box.center) if hold_target else math.inf
+        pickup_distance = math.dist(position, battle_target.box.center) if battle_target else math.inf
         incidental = (attack_mode and not loot_safe and enemy_ttc > .25 and stop_metrics is not None
-                      and stop_metrics[4] > bullet_margin and pickup_distance <= 4 * (state.tile_size or 48))
-        if incidental:
+                      and stop_metrics[4] > bullet_margin and battle_target is not None
+                      and pickup_distance <= 4 * tile)
+        retreat_loot = (not attack_mode and enemy_ttc > .25 and stop_metrics is not None
+                        and stop_metrics[4] > bullet_margin and battle_target is not None
+                        and pickup_distance <= 2.5 * tile)
+        if incidental or retreat_loot:
             min_loot_clearance = max(p[0] for p in positions.values() if p is not None) - player.box.radius / 2
         context = TacticalContext(attack_mode, bool(selected and selected.hit),
                                   tuple(-math.inf if p is None else p[0] for direction, p in positions.items()
@@ -522,6 +606,14 @@ class RulePolicy:
                 return TacticalDecision((action,), context)
             replacement = next((p.track for p in loot if p.reachable and not p.value
                                 and 2 <= p.kind <= 10 and p.kind != 8), None)
+            baseline = collect(hold_target, auto_use)
+            if residual:
+                # Do not abandon uncontested loot. Allow spending an item to make room.
+                if replacement and can_use and not auto_use:
+                    use = collect(replacement, True)
+                    return TacticalDecision((baseline, use), context, baseline,
+                                            lambda values: use if values[4] > .5 else baseline)
+                return TacticalDecision((baseline,), context, baseline)
             actions = []
             for tactic in TacticalAction:
                 use_item = can_use and (held == 8 or tactic.use_now and replacement is not None)
@@ -529,29 +621,13 @@ class RulePolicy:
                 if use_item and replacement is not None:
                     target = replacement
                 actions.append(collect(target, use_item))
-            return TacticalDecision(tuple(actions), context, collect(hold_target, auto_use))
+            return TacticalDecision(tuple(actions), context, baseline)
 
-        # Releasing a dangerous route must not let aim/loot select another
-        # line with a predicted bullet hit when a clear one is available.
-        safe = {d: p for d, p in positions.items() if p is not None and p[0] > 0}
-        if boss and bullets:
-            safe = {d: p for d, p in safe.items() if p[4] > 0} or safe
+        def rule_score(direction, motion_time=None):
+            metrics = positions[direction] if motion_time is None else geometry(direction, motion_time)
+            return score(metrics, TacticalAction.BALANCED, battle_target, pursuit_pickup=battle_pickup)
 
-        def rule_score(direction):
-            return score(positions[direction], TacticalAction.BALANCED, hold_target)
-
-        def route_metrics(direction):
-            if direction is Direction.STOP:
-                return None
-            path = geometry(direction, command_seconds)
-            if path is None or path[0] <= 0 or path[4] <= 0:
-                return None
-            if boss and (boss_position_cost(state, path[2], path[3], boss_center)
-                         > boss_position_cost(state, x, y, boss_center)):
-                return None
-            return path
-
-        move = max(safe or Direction, key=rule_score)
+        move = max(Direction, key=rule_score)
         blocked = positions[move] is None
         if blocked:
             move = Direction.STOP
@@ -568,8 +644,6 @@ class RulePolicy:
             # Blacklist the active firing goal so we do not immediately route back into the same corner.
             if self.firing_goal is not None:
                 self.blocked_firing_goals.add(self.firing_goal)
-            self.blocked_firing_goals.update(goal for goal, until in self.deferred_goals.items()
-                                             if state.captured_at < until)
             dx, dy = (self.last_move.value if stuck_push
                       else (x - last_position[0], y - last_position[1]))
             candidates = []
@@ -580,9 +654,8 @@ class RulePolicy:
                 away = mx * dx + my * dy
                 if not stuck_push and away < 0:
                     continue
-                path = route_metrics(direction)
-                if path is not None:
-                    safety = score(path, TacticalAction.BALANCED, hold_target)
+                safety = rule_score(direction, command_seconds)
+                if safety != -float("inf"):
                     candidates.append((abs(away) if stuck_push else away, -safety, direction))
             if candidates:
                 _, _, self.escape_move = min(candidates, key=lambda candidate: candidate[:2])
@@ -592,7 +665,7 @@ class RulePolicy:
         if takeover:
             self.escape_steps = 0
         if self.escape_steps:
-            if attack_mode and route_metrics(self.escape_move) is not None:
+            if attack_mode and rule_score(self.escape_move, command_seconds) != -float("inf"):
                 move, blocked, escaping = self.escape_move, False, True
                 self.escape_steps -= 1
             else:
@@ -602,12 +675,9 @@ class RulePolicy:
             if self.firing_target != target.identifier:
                 self.firing_goal = None
                 self.firing_target = target.identifier
-                self.deferred_goals.clear()
                 self.blocked_firing_goals.clear()
                 self.goal_closest, self.goal_stalled = math.inf, 0
                 self.next_firing_search = 0.0
-            if self.firing_goal is not None and oscillating and not damage_or_kill and (boss or self.idle_decisions >= 2):
-                self._defer_firing_goal(state.captured_at)
             if boss and self.firing_goal is not None and not can_hit_from(state, target, self.firing_goal, age):
                 # A moving boss can expose this lane again. Don't blacklist it.
                 self.firing_goal = None
@@ -638,10 +708,7 @@ class RulePolicy:
                         self.next_firing_search = 0.0
             if self.firing_goal is None and state.captured_at >= self.next_firing_search:
                 self.firing_route_cells.clear()
-                self.deferred_goals = {goal: until for goal, until in self.deferred_goals.items()
-                                       if state.captured_at < until}
-                excluded = self.blocked_firing_goals | self.deferred_goals.keys()
-                self.firing_goal = firing_destination(state, target, age, excluded=excluded)
+                self.firing_goal = firing_destination(state, target, age, excluded=self.blocked_firing_goals)
                 self.goal_closest = math.dist((x, y), self.firing_goal) if self.firing_goal is not None else math.inf
                 self.goal_stalled = 0
                 self.next_firing_search = state.captured_at + (BOSS_REPLAN_INTERVAL if boss else .5)
@@ -652,60 +719,63 @@ class RulePolicy:
                                     clearance=movement_clearance, arrival_radius=0)
                 # Follow one short command before re-reading the native state;
                 # requiring a straight .25s path rejects valid corner turns.
-                if route_metrics(route.move) is not None:
+                metrics = geometry(route.move, command_seconds)
+                bullet_clear = not bullets or (metrics is not None and metrics[4] > (0 if takeover else player.box.radius))
+                opposite = (boss and bullets and self.last_move is not Direction.STOP
+                            and route.move.value == (-self.last_move.value[0], -self.last_move.value[1]))
+                if route.move is not Direction.STOP and metrics is not None and metrics[0] > 0 and bullet_clear and not opposite:
                     move, blocked, routing = route.move, False, True
-                elif boss:
-                    self._defer_firing_goal(state.captured_at)
+                elif boss and bullets and (not bullet_clear or opposite):
+                    self.firing_goal = None
+                    self.goal_closest, self.goal_stalled = math.inf, 0
+                    self.next_firing_search = max(self.next_firing_search, state.captured_at + BOSS_REPLAN_INTERVAL)
         else:
             self.firing_goal = None
             self.goal_closest, self.goal_stalled = math.inf, 0
         if distant_recovery:
-            route = self._distant_route(state, movement_clearance, route_metrics)
+            route = self._distant_route(state, movement_clearance, command_seconds, geometry)
             if route is not None:
                 move, blocked, routing = route.move, False, True
         if takeover and not routing:
-            safe_short = [(direction, path) for direction in Direction
-                          if (path := route_metrics(direction)) is not None]
+            safe_short = [(direction, metrics) for direction in Direction if direction is not Direction.STOP
+                          and (metrics := geometry(direction, command_seconds)) is not None and metrics[0] > 0]
             if safe_short:
                 move, blocked = max(safe_short, key=lambda entry: entry[1][:2])[0], False
         # Ten unchanged native observations (~0.5s at the default cadence)
         # trigger active rule recovery.
         recovering = False
         if self.idle_decisions >= 10 and target is not None:
-            safe_moves = [d for d in safe if d is not Direction.STOP]
+            safe_moves = [d for d in Direction if d is not Direction.STOP and rule_score(d) != -float("inf")]
             if move is Direction.STOP and safe_moves:
                 move = max(safe_moves, key=rule_score)
                 blocked = False
             recovering = move is not Direction.STOP
-        # A full stride may be impossible even though a short step fits.
-        # Keep solid walls, drop only the extra attack buffer and compare
-        # against standing still when every escape predicts a collision.
-        trapped = not any(c > 0 for c in context.clearance)
-        if not clearing and not routing and not escaping and trapped:
-            def escape_rank(path):
-                gap, future, px, py, bullet_gap = path
-                edge = min(px, py, state.width - px, state.height - py)
-                return (bullet_gap > 0 and gap > 0, min(gap, bullet_gap),
-                        future + .35 * min(edge, 160) - .1 * math.dist((px, py), (state.width / 2, state.height / 2)))
-
-            exits = [(d, p) for d in Direction if d is not Direction.STOP
-                     and (p := geometry(d, command_seconds, escape=True)) is not None]
-            if exits:
-                direction, path = max(exits, key=lambda item: escape_rank(item[1]))
-                stay = geometry(Direction.STOP, command_seconds, escape=True)
-                if escape_rank(path)[0] or stay is None or escape_rank(path) > escape_rank(stay):
-                    move, blocked, escaping = direction, False, True
+        has_safe_move = any(d is not Direction.STOP and p is not None and p[0] > 0 for d, p in positions.items())
+        unfreezing = False
+        if not clearing and not routing and not escaping and not takeover and not has_safe_move and move is Direction.STOP:
+            stop_short = geometry(Direction.STOP, command_seconds, allow_tight=True)
+            short_candidates = [(d, m) for d in Direction if d is not Direction.STOP
+                                and (m := geometry(d, command_seconds, allow_tight=True)) is not None]
+            if short_candidates:
+                positive = [(d, m) for d, m in short_candidates if m[0] > 0]
+                if positive:
+                    best_dir, best_metrics = max(positive, key=lambda entry: space_score(entry[1])[0])
+                    if blocked or stop_short is None or stop_short[0] <= 0 or best_metrics[0] > stop_short[0] + 1.0:
+                        move, blocked, unfreezing = best_dir, False, True
                 else:
-                    move = Direction.STOP
+                    best_dir, best_metrics = max(short_candidates,
+                                                 key=lambda entry: (entry[1][0], space_score(entry[1])[0]))
+                    if blocked or stop_short is None or best_metrics[0] > stop_short[0] + 1.0:
+                        move, blocked, unfreezing = best_dir, False, True
         self.last_move = move
         reason = ("all movement candidates rejected by collision/safety checks" if blocked else
                   "route around blockers to a clear firing position" if routing else
                   "predictive 8-way fire / enemy avoidance / bullet sweep / safe loot")
+        if unfreezing:
+            reason = "tight-space short-step escape; " + reason
         if recovering:
             reason = "idle recovery: active safe movement; " + reason
-        if escaping and trapped:
-            reason = "short clearance escape; " + reason
-        elif escaping:
+        if escaping:
             reason = "oscillation recovery: move out of repeated path; " + reason
         if distant_recovery:
             reason = f"distant recovery; waypoint={self.distant_goal}" + (f"; {route.reason}" if routing else "")
@@ -714,22 +784,19 @@ class RulePolicy:
                        + route.reason)
         if takeover:
             reason = f"no-damage recovery ({self.no_damage_steps} steps); " + reason
-        vulnerable = can_use and native["scalars"][10] <= 0
         imminent = bullet_ttc <= .14 or enemy_ttc <= .20 and distance <= player.box.radius * 2.5
         survival_item = vulnerable and held in (2, 3, 4, 7, 9, 10)
-        combat_buff = bool(state.enemies) and (
-            can_use and held in (2, 3, 5, 6, 7)
-            or vulnerable and (held == 10 or held == 4 and len(state.enemies) >= 3)
-        )
-        auto_use = auto_use or combat_buff or survival_item and imminent
+        required_use = auto_use or survival_item and imminent
+        auto_use = required_use or combat_buff or swap_use
         confined = (survival_item and not imminent and sum(c > 0 for c in context.clearance) <= 2
-                    and (bullet_ttc <= .22 or sum(math.dist(position, e.box.center) <= 120 for e in state.enemies) >= 3))
-        short_move = routing or escaping or takeover
+                    and (bullet_ttc <= .22 or (not has_safe_move and (not attack_mode or enemy_ttc <= .25))
+                         or sum(math.dist(position, e.box.center) <= 120 for e in state.enemies) >= 3))
+        short_move = routing or escaping or takeover or unfreezing
         aims = {}
 
         def action_for(direction, use_item):
             if confined and not use_item:
-                path = geometry(direction, command_seconds) if short_move else positions[direction]
+                path = geometry(direction, command_seconds, allow_tight=unfreezing) if short_move else positions[direction]
                 use_item = path is None or path[0] <= player.box.radius / 2
             if direction not in aims:
                 # The shot may spawn after the player starts moving.
@@ -758,7 +825,42 @@ class RulePolicy:
 
             action = self._recover_exit(state, action_for(move, auto_use), command_seconds, progression, safe_escape)
             return TacticalDecision((action,), context)
-        if short_move or blocked or recovering or not safe:
+        safe = {d: p for d, p in positions.items() if p is not None and p[0] > 0}
+        emergency = vulnerable and held in (4, 9) and (distance < 2 * player.box.radius or bullet_ttc <= .22)
+        fixed_move = short_move or blocked or recovering or not safe
+        if residual and fixed_move:
+            return TacticalDecision((action_for(move, auto_use or emergency),), context)
+        if residual:
+            # Only rank already safe moves. The zero vector uses the same arithmetic as BALANCED.
+            quadrants = [0] * 4
+            for enemy in state.enemies:
+                ex, ey = enemy.box.center
+                quadrants[2 * (ey >= y) + (ex >= x)] += 1
+            urgent = battle_pickup is not None and (battle_pickup.kind == 8 or battle_pickup.remaining_ms <= 1000)
+
+            def select(delta):
+                direction = max(safe, key=lambda d: score(safe[d], TacticalAction.BALANCED, battle_target, delta,
+                                                          pursuit_pickup=battle_pickup))
+                item = delta[4] if delta is not None else 0.
+                use = required_use or emergency or ((combat_buff or swap_use) and item >= -.5) or (can_use and item > .5)
+                return action_for(direction, use)
+
+            baseline = select(None)
+            # Extremal controls witness a real input choice. Do not train on forced frames.
+            extremes = (-1., 1.)
+            probes = product(extremes, extremes if attack_mode else (0.,),
+                             extremes if battle_target and (attack_mode or retreat_loot) else (0.,),
+                             extremes)
+            for probe in probes:
+                alt = select((*probe, 0.))
+                if alt != baseline:
+                    return TacticalDecision((baseline, alt), context, baseline, select)
+            if can_use:
+                alt = select((0., 0., 0., 0., -1. if baseline.use_item else 1.))
+                if alt != baseline:
+                    return TacticalDecision((baseline, alt), context, baseline, select)
+            return TacticalDecision((baseline,), context, baseline)
+        if fixed_move:
             fixed = action_for(move, auto_use)
             actions = (fixed,)
             if not takeover and can_use and not fixed.use_item:
@@ -769,13 +871,12 @@ class RulePolicy:
             for tactic in TacticalAction:
                 use_item = auto_use or can_use and tactic.use_now
                 mode = tactic.movement_mode
-                pursuit = loot_target if mode is TacticalAction.PRIORITY_LOOT else hold_target
-                selected_move = max(safe, key=lambda direction: score(safe[direction], mode, pursuit))
+                pursuit = loot_target if mode is TacticalAction.PRIORITY_LOOT else battle_target
+                pursuit_item = loot_pickup if mode is TacticalAction.PRIORITY_LOOT else battle_pickup
+                selected_move = max(safe, key=lambda direction: score(safe[direction], mode, pursuit,
+                                                                      pursuit_pickup=pursuit_item))
                 actions.append(action_for(selected_move, use_item))
-        baseline = actions[0]
-        emergency = vulnerable and held in (4, 9) and (distance < 2 * player.box.radius or bullet_ttc <= .22)
-        if emergency:
-            baseline = replace(baseline, use_item=True)
+        baseline = replace(actions[0], use_item=True) if emergency else actions[0]
         return TacticalDecision(tuple(actions), context, baseline)
 
     @staticmethod

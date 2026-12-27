@@ -1,5 +1,6 @@
 """Typed observations and actions; this module has no desktop permissions."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 import math
@@ -213,6 +214,7 @@ class TacticalDecision:
     actions: tuple[Action, ...]
     context: TacticalContext = TacticalContext()
     baseline: Action | None = None
+    residual: Callable[[tuple[float, ...]], Action] | None = None
 
     def action_for(self, tactic):
         if tactic is None:

@@ -12,22 +12,27 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from prairieking.real_observation import BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, bounded, encode_observation, validate_native
+from prairieking.real_observation import (BOSS_WAVES, DIRECTIONS, OBSERVATION_SIZE, RESIDUAL_SIZE,
+    WallClock, bounded, encode_observation, pressure_features, validate_native)
 from prairieking.policy import RulePolicy, stationary_contact
 from prairieking.state import Box, Combat, Direction, GameState, Scene, TacticalAction, TacticalContext, Track, tracked_velocity
 
 STALL_REQUESTS = 1200
+DEATH_CATEGORIES = ("route_blunder", "freeze_or_item", "corner_trap", "center_overwhelmed")
+TRACE_ANCHORS = (3000, 2000, 1500, 1000, 600, 300, 150, 50)
+BUTTONS = ("0", "U", "D", "L", "R", "UL", "UR", "DL", "DR")
 EVENT_KEYS = frozenset({
     "life_lost", "kills", "damage_dealt", "stage_cleared", "coin_value", "items_picked", "items_used",
     "missed_coin_value", "missed_items", "kill_latency_sum", "seconds", "victory", "game_over", "pre_final_boss",
 })
-OUTCOME_TERMS = ("life_lost", "game_over", "pre_final_boss", "victory", "deathless_bonus",
+OUTCOME_TERMS = ("life_lost", "first_life_lost_penalty", "game_over", "pre_final_boss", "victory", "deathless_bonus",
                  "stage_deathless_bonus", "stage_loot_bonus", "stage_speed_bonus", "stage_dps_bonus", "clear_polish_bonus")
 
 class RuleController:
     """Adapt actual native fields to the same rules used by the desktop."""
 
-    def __init__(self, command_seconds=.05, *, params=None, dps_aim=False):
+    def __init__(self, command_seconds=.05, *, params=None, dps_aim=False, residual=False):
+        self.residual = residual
         self.dps_aim = dps_aim
         self.params = params
         self.command_seconds = command_seconds
@@ -72,7 +77,7 @@ class RuleController:
             box = Box(item["x"] - w // 2, item["y"] - h // 2, w, h)
             vx, vy = tracked_velocity(box, old.get(item["id"]), dt, tile)
             enemies.append(Track(item["id"], "enemy", box, 1, vx, vy, item["health"], item["kind"]))
-        bullets = tuple(Track(b["id"], "bullet", Box(b["x"], b["y"], max(2, tile / 6), max(2, tile / 6)),
+        bullets = tuple(Track(b["id"], "bullet", Box(b["x"], b["y"], max(2, tile / 4), max(2, tile / 4)),
                               1, b["dx"] * 60, b["dy"] * 60) for b in raw["enemy_bullets"])
         coins = tuple(Track(p["id"], "coin", Box(p["x"] - tile / 2, p["y"] - tile / 2, tile, tile), 1)
                       for p in raw["pickups"] if p["value"] in (1, 5))
@@ -117,11 +122,17 @@ class RuleController:
     def plan(self, state):
         # The game is paused between RPCs: prediction uses native game time,
         # not SSH latency or the cloud host's wall clock.
-        return self.policy.plan(state, age=0.0, command_seconds=self.command_seconds)
+        options = {"residual": True} if self.residual else {}
+        return self.policy.plan(state, age=0.0, command_seconds=self.command_seconds, **options)
 
     def choose(self, decision, tactic=TacticalAction.BALANCED):
-        action = (self.policy.tactical_action(self.previous, decision, tactic, command_seconds=self.command_seconds)
-                  if self.dps_aim else decision.action_for(tactic))
+        if self.residual:
+            action = self.policy.residual_action(self.previous, decision, tactic,
+                                                 command_seconds=self.command_seconds, dps_aim=self.dps_aim)
+        elif self.dps_aim:
+            action = self.policy.tactical_action(self.previous, decision, tactic, command_seconds=self.command_seconds)
+        else:
+            action = decision.action_for(tactic)
         self.last_reason = action.reason
         self.last_aim_target_id = action.aim_target_id
         return [DIRECTIONS.index(action.move), DIRECTIONS.index(action.aim), int(action.use_item)]
@@ -285,11 +296,58 @@ def _likely_cause(state):
     return "unknown"
 
 
+def _edge(state):
+    x, y = state.player.box.center
+    return min(x, y, state.width - x, state.height - y)
+
+
+def _routing(reason):
+    return "route around" in reason or "recovery" in reason
+
+
+def _loss_category(window, recent, edge, wall_ms, now, routed, missed_item):
+    """Ordered diagnostic heuristics. Mark spatial fallbacks when history is inconclusive."""
+    if recent:
+        reversal = window[-1]["reverse_ms" if routed else "route_reverse_ms"]
+        if (now - reversal <= 1000
+                or sum(sd for sd, _ in recent) >= 2 * len(recent)):
+            return "route_blunder", False
+        if any(frozen for _, frozen in recent) or missed_item:
+            return "freeze_or_item", False
+        if recent[-1][0] <= 1:
+            if edge >= 140:
+                return "center_overwhelmed", False
+            if wall_ms >= 1000 or any(now - f["time"] >= 1000 and f["edge"] >= 160 for f in window):
+                return "corner_trap", False
+    return ("corner_trap" if edge < 140 else "center_overwhelmed"), True
+
+
+def _loss_trace(window, now):
+    trace = []
+    used = set()
+    for anchor in TRACE_ANCHORS:
+        if not window or (anchor != 50 and anchor > now - window[0]["time"] + 16):
+            continue
+        frame = min(window, key=lambda f: abs(now - f["time"] - anchor))
+        age = now - frame["time"]
+        if age in used:
+            continue
+        used.add(age)
+        x, y = frame["pos"]
+        move, aim, use = frame["action"]
+        q = "/".join(map(str, frame["q"]))
+        trace.append(f"-{age}ms ({x},{y}) e={round(frame['edge'])} sd={frame['sd']} ttc={frame['ttc']} "
+                     f"q={q} m={BUTTONS[move]} a={BUTTONS[aim]} u={use} rl={frame['rl']}")
+    return trace
+
+
 class OriginalGameEnv(gym.Env):
+    residual = False
     metadata = {"render_modes": []}  # Original game owns its actual window/graphics.
 
     def __init__(self, settings, weights, index=0, check_resources=None, *, gamma=.998, baseline=False,
-                 expected_engine=None, rule_params=None):
+                 expected_engine=None, rule_params=None, schema=7):
+        self.residual = schema == 8
         super().__init__()
         self.settings, self.weights, self.gamma = settings, weights, gamma
         self.baseline = baseline
@@ -304,10 +362,12 @@ class OriginalGameEnv(gym.Env):
         self.navigation_stalled = False
         self.progress = None
         self.levels = set()
-        self.progression = RuleController(settings["action_repeat"] / 60, params=rule_params,
+        self.progression = RuleController(settings["action_repeat"] / 60, params=rule_params, residual=self.residual and not baseline,
                                           dps_aim=not baseline and weights.get("stage_dps_bonus", 0) > 0)
-        self.action_space = spaces.Discrete(len(TacticalAction))
-        self.observation_space = spaces.Box(-1, 1, shape=(OBSERVATION_SIZE,), dtype=np.float32)
+        self.action_space = (spaces.Box(-1, 1, shape=(5,), dtype=np.float32) if self.residual
+                             else spaces.Discrete(len(TacticalAction)))
+        size = RESIDUAL_SIZE if self.residual else OBSERVATION_SIZE
+        self.observation_space = spaces.Box(-1, 1, shape=(size,), dtype=np.float32)
 
     def read(self, packet):
         if (packet.get("protocol") != 1 or packet.get("origin") != "stardew-original"
@@ -319,13 +379,17 @@ class OriginalGameEnv(gym.Env):
         self.raw = packet["state"]
         self.state = self.progression.state(self.raw)
         self.decision = None if packet["terminated"] else self.progression.plan(self.state)
+        if self.residual:
+            wall_ms = self.wall_clock.update(self.state)
+            if packet["terminated"] or self.baseline or self.decision.residual is not None:
+                self.pressure = pressure_features(self.state, wall_ms)
         self.levels.add(tuple(int(v) for v in self.raw["scalars"][2:4]))
         if len(self.levels) > 256:
             raise ValueError("Original level history exceeds its bound")
 
     def _observation(self):
         context = self.decision.context if self.decision is not None else TacticalContext()
-        return encode_observation(self.state, context)
+        return encode_observation(self.state, context, pressure=self.pressure if self.residual else None)
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
@@ -341,6 +405,9 @@ class OriginalGameEnv(gym.Env):
         packet = self.connection.request({"op": "reset", "seed": internal_seed})
         validate_events(packet.get("events"))
         self.progression.reset()
+        self.wall_clock = WallClock()
+        self.native_ms = 0.
+        self.loss_events = []
         self.read(packet)
         self.navigation_stalled = False
         self.progress = NavigationProgress(self.raw)
@@ -409,6 +476,9 @@ class OriginalGameEnv(gym.Env):
             totals[key] += value
 
         terms = {key: weight * events.get(key, 0.0) for key, weight in self.weights.items()}
+        if (events["life_lost"] and totals["life_lost"] == events["life_lost"]
+                and "first_life_lost_penalty" in self.weights):
+            terms["first_life_lost_penalty"] = self.weights["first_life_lost_penalty"]
         terms["seconds"] = self.weights["seconds"] * self.time_cost_units(before, events["seconds"])
         if events["stage_cleared"] > 0:
             if self.stage_life_lost == 0:
@@ -468,34 +538,61 @@ class OriginalGameEnv(gym.Env):
 
     def _deaths(self, *, reset=False):
         if reset or getattr(self, "episode_deaths", None) is None:
-            self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None, "last": None}
-            # Native commands advance action_repeat ticks at 60 Hz. Retain at most one second.
-            self._loss_window = deque(maxlen=60 // self.settings["action_repeat"])
+            self.episode_deaths = {"by_stage": {}, "by_cause": {}, "flags": {}, "first": None, "last": None,
+                                   "by_category": dict.fromkeys(DEATH_CATEGORIES, 0)}
+            self._loss_window = deque(maxlen=60)
+            self._recent_loss = deque(maxlen=3)
             self._loss_stage = None
         return self.episode_deaths
 
-    def _remember_decision(self, tactic, receipt):
+    def _remember_decision(self, tactic, receipt, end_ms):
         """Record compact pre-command context, including rule-only steps inside a PPO action."""
-        if self._deaths()["first"] is not None:
-            return
+        first_pending = self._deaths()["first"] is None
         stage = tuple(self.raw["scalars"][2:4])
-        if self.state.scene is not Scene.BATTLE or self._loss_stage != stage:
-            self._loss_window.clear()
+        now = round(self.raw["scalars"][12])
+        window = self._loss_window
+        if (self.state.scene is not Scene.BATTLE or self._loss_stage != stage
+                or window and not 0 < now - window[-1]["time"] <= 150):
+            window.clear()
+            self._recent_loss.clear()
             self._loss_stage = stage
             if self.state.scene is not Scene.BATTLE:
                 return
-        now = round(self.raw["scalars"][12])
-        while self._loss_window and now - self._loss_window[0]["time_ms"] >= 1000:
-            self._loss_window.popleft()
+        while window and end_ms - window[0]["time"] > 3000:
+            window.popleft()
         context = self.decision.context
-        effective = self.decision.rl_effective
-        self._loss_window.append({
-            "time_ms": now, "position": list(self.state.player.box.center),
-            "safe_directions": sum(gap > 0 for gap in context.clearance),
-            "threat_ttc_ms": round(context.threat_ttc * 1000) if math.isfinite(context.threat_ttc) else None,
-            "held_item": self.raw["held_item"], "can_use_item": RulePolicy._can_use_item(self.raw),
-            "rl_effective": effective, "ppo_tactic": tactic.name if effective and tactic is not None else None,
-            "action": list(receipt["action"]), "input_ticks": receipt["input_ticks"],
+        sd = sum(gap > 0 for gap in context.clearance)
+        move = receipt["action"][0]
+        close = context.threat_distance <= self.state.player.box.radius or context.threat_ttc <= .2
+        self._recent_loss.append((sd, close and not move))
+        x, y = self.state.player.box.center
+        edge = _edge(self.state)
+        q = [0] * 4
+        if first_pending:
+            for enemy in self.state.enemies:
+                ex, ey = enemy.box.center
+                q[2 * (ey >= y) + (ex >= x)] += 1
+        previous = window[-1] if window else None
+        route = _routing(self.progression.last_reason)
+        reverse_ms = route_reverse_ms = -math.inf
+        if previous:
+            reverse_ms, route_reverse_ms = previous["reverse_ms"], previous["route_reverse_ms"]
+            dx, dy = DIRECTIONS[previous["action"][0]].value
+            if move and DIRECTIONS[move].value == (-dx, -dy):
+                reverse_ms = now
+                if route or previous["route"]:
+                    route_reverse_ms = now
+        # Keep one sample per 50ms bucket but observe every reversal and STOP.
+        if previous and now // 50 == previous["time"] // 50:
+            window.pop()
+        window.append({
+            "time": now, "end": end_ms, "pos": (round(x), round(y)), "edge": edge, "q": q, "sd": sd,
+            "wall_start": previous["wall_start"] if previous and edge < 140 and previous["edge"] < 140 else now,
+            "route": route, "reverse_ms": reverse_ms, "route_reverse_ms": route_reverse_ms,
+            "ttc": round(context.threat_ttc * 1000) if math.isfinite(context.threat_ttc) else "-",
+            "rl": (("R" if self.residual else "BALK"[tactic.movement_mode])
+                   if self.decision.rl_effective and tactic is not None else "-"),
+            "action": tuple(receipt["action"]),
         })
 
     def _record_loss(self, before, state, decision, reason, count):
@@ -510,7 +607,7 @@ class OriginalGameEnv(gym.Env):
             self.combat_stats["trap:" + cause] += count
         if RulePolicy._can_use_item(before) and before["held_item"] in (2, 3, 4, 5, 6, 7, 9, 10):
             tags.append(f"item:{before['held_item']}")
-        if "route around" in reason or "recovery" in reason:
+        if _routing(reason):
             tags.append("route")
             if cause == "bullet" and stage in ("0-4", "2-8"):
                 self.combat_stats["route_bullet:" + stage] += count
@@ -520,12 +617,30 @@ class OriginalGameEnv(gym.Env):
             key = tag.partition(":")[0]
             deaths["flags"][key] = deaths["flags"].get(key, 0) + count
         x, y = state.player.box.center
+        window = self._loss_window
+        edge = _edge(state)
+        now = window[-1]["end"] if window else 0
+        wall_ms = now - window[-1]["wall_start"] if window and edge < 140 else 0
+        missed = (window and window[-1]["sd"] <= 1 and not window[-1]["action"][2]
+                  and before["held_item"] in (2, 3, 4, 7, 9, 10) and RulePolicy._can_use_item(before))
+        category, fallback = _loss_category(window, self._recent_loss, edge, wall_ms, now, "route" in tags, missed)
+        deaths["by_category"][category] += count
+
+        if fallback:
+            deaths["flags"]["inferred"] = deaths["flags"].get("inferred", 0) + count
         if deaths["first"] is None:
-            deaths["first"] = {"stage": stage, "cause": cause, "flags": tags, "position": [x, y],
-                               "phase": before["guidance"]["phase"], "decisions": list(self._loss_window)}
-            self._loss_window.clear()
+            deaths["first"] = {
+                "stage": stage, "cause": cause, "category": category, "flags": tags + (["inferred"] if fallback else []),
+                "phase": before["guidance"]["phase"], "pos": [round(x), round(y)], "edge": round(edge),
+                "edge_3s_ago": round(window[0]["edge"]) if window and now - window[0]["time"] >= 2950 else None,
+                "wall_ms": wall_ms, "rl_ratio": round(sum(f["rl"] != "-" for f in window) / len(window), 3) if window else 0,
+                "trace": _loss_trace(window, now),
+            }
+        window.clear()
+        self._recent_loss.clear()
         suffix = f" [{','.join(tags)}]" if tags else ""
         deaths["last"] = f"{stage} {cause} ({round(x)},{round(y)}){suffix}"
+        return category
 
     def _step_original(self, tactic):
         before = self.raw
@@ -539,21 +654,28 @@ class OriginalGameEnv(gym.Env):
         receipt = input_receipt(packet, action, ticks)
         before_state, before_decision = self.state, self.decision
         rule_reason = self.progression.last_reason
-        self._remember_decision(tactic, receipt)
+        self._remember_decision(tactic, receipt, round(before["scalars"][12] + events["seconds"] * 1000))
         self._record_combat(before, before_decision, events, receipt)
+        if self.residual:
+            self.native_ms += events["seconds"] * 1000
         self.read(packet)
+        terms = self._account(before, events, receipt)
         if events["life_lost"]:
-            self._record_loss(before, before_state, before_decision, rule_reason, int(events["life_lost"]))
+            category = self._record_loss(before, before_state, before_decision, rule_reason, int(events["life_lost"]))
+            if self.residual:
+                debit = terms["life_lost"] + terms.get("first_life_lost_penalty", 0.)
+                self.loss_events.append((round(self.native_ms), category, debit, tuple(before["scalars"][2:4])))
         self.progress.observe(before, self.raw, events)
-        return packet, receipt, self._account(before, events, receipt)
+        return packet, receipt, terms
 
     def _advance_rules(self, packet, credit=None, starting_wave=None):
         """Park only at a live frame where the policy can change native input."""
         count = 0
         left_battle = False
-        automatic_tactic = None if self.baseline else TacticalAction.BALANCED
+        automatic_tactic = None if self.baseline or self.residual else TacticalAction.BALANCED
         while not packet["terminated"] and (
-                self.state.scene is not Scene.BATTLE or not self.baseline and not self.decision.rl_effective):
+                self.state.scene is not Scene.BATTLE or not self.baseline and (
+                    self.decision.residual is None if self.residual else not self.decision.rl_effective)):
             before = self.raw
             phase = before["guidance"]["phase"]
             left_battle |= phase != "battle"
@@ -597,6 +719,25 @@ class OriginalGameEnv(gym.Env):
 
     def _danger_potential(self):
         context = self.decision.context
+        if self.residual:
+            pressure = self.pressure
+            # Closest approach to the current position over the next two seconds.
+            x, y = self.state.player.box.center
+            closing = 0.
+            for enemy in self.state.enemies:
+                ex, ey = enemy.box.center
+                dx, dy = ex - x, ey - y
+                vx, vy = enemy.vx, enemy.vy
+                approach = -(dx * vx + dy * vy)
+                if approach > 0:
+                    t = min(2., approach / (vx * vx + vy * vy))
+                    gap = math.hypot(dx + vx * t, dy + vy * t)
+                    closing += max(0., 1 - gap / 160) * (1 - t / 2)
+            surround = min(1., pressure[11] + closing / 3)
+            trapped = sum(gap > 0 for gap in context.clearance) <= 1
+            # Pressure grows before contact and during the first two seconds along a wall.
+            wall = max(pressure[9], (1 - pressure[8]) * (.5 + .5 * pressure[10]))
+            return -.05 * min(1., .45 * wall + .35 * surround + .20 * trapped)
         if not math.isfinite(context.threat_distance):
             return 0.0
         if (sum(gap > 0 for gap in context.clearance) <= 1
@@ -610,6 +751,10 @@ class OriginalGameEnv(gym.Env):
         if self.baseline:
             if tactic is not None:
                 raise ValueError("The rule baseline does not take a tactical action")
+        elif self.residual:
+            tactic = np.asarray(tactic, dtype=np.float32)
+            if not self.action_space.contains(tactic):
+                raise ValueError("Expected five bounded residual controls")
         else:
             if isinstance(tactic, bool) or not isinstance(tactic, (int, np.integer)):
                 raise ValueError("Expected a tactical action index")
@@ -617,7 +762,14 @@ class OriginalGameEnv(gym.Env):
         previous_events = self.episode_events.copy()
         starting_wave = self.raw["scalars"][3]
         start_potential = self._danger_potential()
+        if self.residual:
+            self.loss_events = []
+            stage = tuple(self.raw["scalars"][2:4])
+            start_ms, edge = round(self.native_ms), _edge(self.state)
         packet, receipt, credit = self._step_original(tactic)
+        if self.residual:
+            entering = (not self.loss_events and self.state.scene is Scene.BATTLE
+                        and _edge(self.state) < min(edge, 160) and receipt["moved_ticks"] > 0)
         rule_reason = self.progression.last_reason
         self._check_progress(packet, receipt, rule_reason)
         packet, automatic_requests = self._advance_rules(packet, credit, starting_wave)
@@ -635,10 +787,17 @@ class OriginalGameEnv(gym.Env):
         self.finished = terminated
         events = {key: value - previous_events[key] for key, value in self.episode_events.items()}
         info = {**events, "reward_terms": credit, "origin": "stardew-original", "input": receipt,
-                "tactic": "RULE_BASELINE" if self.baseline else tactic.name,
+                "tactic": "RULE_BASELINE" if self.baseline else tactic.round(3).tolist() if self.residual else tactic.name,
                 "rule_reason": rule_reason, "navigation_steps": automatic_requests,
                 "terminal_reason": reason, "room_elapsed_seconds": self.room_elapsed_seconds,
                 "level": list(max(self.levels))}
+        if self.residual and not self.baseline:
+            info["guidance"] = dict(time_ms=start_ms, stage=stage, wall_entering=entering,
+                                    effective=receipt["input_ticks"] > 0,
+                                    stage_hard=stage[1] in BOSS_WAVES or stage in ((1, 9), (1, 10), (1, 11)),
+                                    deathless_focus="first_life_lost_penalty" in self.weights,
+                                    first_loss=bool(credit.get("first_life_lost_penalty")),
+                                    losses=self.loss_events)
         if terminated:
             drops = self.episode_events["items_picked"] + self.episode_events["missed_items"]
             info["episode"] = {"r": float(sum(self.episode_reward_terms.values())), "l": self.steps,

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from prairieking.ballistics import Shot, overlap_time, solutions
 from prairieking.navigation import can_hit_from, exit_action, firing_destination
 from prairieking.policy import RulePolicy
-from prairieking.state import Action, Box, Combat, TacticalAction, Direction, GameState, Scene, Track
+from prairieking.state import Box, Combat, TacticalAction, Direction, GameState, Scene, Track
 
 
 class ShootingTests(unittest.TestCase):
@@ -288,73 +288,141 @@ class ShootingTests(unittest.TestCase):
         self.assertEqual(decision.context.threat_ttc, float("inf"))
         self.assertNotEqual(decision.action_for(TacticalAction.BALANCED).move.value[1], 0)
 
-    def test_boss_route_rejects_late_bullet_after_short_step(self):
+    def test_single_step_bullet_check_blocks_crossing_into_lane_from_safety(self):
+        # Player at (120, 360) is safe standing still from a downward 12x12 bullet at x=96..108.
+        # A full .25s dash left would cross past the lane, but one .05s command stops inside it.
+        bullet = Track(3, "bullet", Box(96, 260, 12, 12), 1, 0, 480)
+        state = replace(self.blocked_state(), enemies=(), bullets=(bullet,), obstacles=())
+        decision = RulePolicy().plan(state, age=0, command_seconds=.05)
+        left_index = [d for d in Direction if d is not Direction.STOP].index(Direction.LEFT)
+        self.assertLessEqual(decision.context.clearance[left_index], 0)
+        self.assertIsNot(decision.action_for(TacticalAction.BALANCED).move, Direction.LEFT)
+
+    def test_single_step_bullet_check_keeps_perpendicular_escape_from_grazing_lane(self):
+        # Player at (324, 345) is on an incoming vertical 12x12 bullet's grazing edge (ttc ~ .25s).
+        # One .05s step right still grazes the 18px box, so perpendicular escape must stay allowed.
         base = self.blocked_state()
-        # At .50 s the bullet overlaps a right step (x=129) but clears a left step (x=111).
-        bullet = Track(3, "bullet", Box(134, 116, 8, 8), 1, 0, 480)
+        player = Track(0, "player", Box(312, 333, 24, 24), 1)
+        bullet = Track(3, "bullet", Box(328, 483, 12, 12), 1, 0, -480)
+        state = replace(base, player=player, enemies=(), bullets=(bullet,), obstacles=(), shot_obstacles=(),
+                        combat=replace(base.combat, sprite_x=312, sprite_y=333))
+        decision = RulePolicy().plan(state, age=0, command_seconds=.05)
+        left_index = [d for d in Direction if d is not Direction.STOP].index(Direction.LEFT)
+        self.assertGreater(decision.context.clearance[left_index], 0)
+        self.assertIsNot(decision.action_for(TacticalAction.BALANCED).move, Direction.STOP)
+
+    def test_boss_routing_rejects_full_horizon_bullet_lane_and_clears_goal(self):
+        # Bullet arrives at y=360 after .35s (inside .55s full horizon) right on the routed step.
+        base = self.blocked_state()
         boss = replace(base.enemies[0], native_kind=-1)
+        bullet = Track(3, "bullet", Box(123, 140, 12, 12), 1, 0, 480)
         state = replace(base, enemies=(boss,), bullets=(bullet,))
-        for steps in (0, 59, 149):
-            with self.subTest(steps=steps), patch("prairieking.policy.firing_destination",
-                                                  return_value=(216, 360)), patch(
-                    "prairieking.policy.exit_action", return_value=Action(Direction.RIGHT)):
-                policy = RulePolicy()
-                policy.run_key = state.run_key
-                policy.no_damage_steps = steps
-                decision = policy.plan(state, age=0)
-                self.assertTrue(decision.context.attack_mode)
-                self.assertNotIn("route around", decision.actions[0].reason)
-                if steps < 149:
-                    self.assertIn((216, 360), policy.deferred_goals)
-                else:
-                    self.assertIsNone(policy.distant_goal)
-                if steps:
-                    self.assertIsNot(decision.actions[0].move, Direction.RIGHT)
+        policy = RulePolicy()
+        policy.run_key = state.run_key
+        with patch("prairieking.policy.firing_destination", return_value=(216, 360)):
+            action = policy.choose(state, age=0, command_seconds=.05)
+        self.assertNotIn("route around blockers", action.reason)
+        self.assertIsNone(policy.firing_goal)
 
-    def test_boss_reversal_temporarily_excludes_lane(self):
+    def test_boss_routing_cancels_immediate_opposite_oscillation_under_bullets(self):
         base = self.blocked_state()
         boss = replace(base.enemies[0], native_kind=-1)
+        harmless_bullet = Track(3, "bullet", Box(680, 680, 12, 12), 1, 0, 120)
+        state = replace(base, enemies=(boss,), bullets=(harmless_bullet,))
         policy = RulePolicy()
-        goal = (216, 360)
-        with patch("prairieking.policy.can_hit_from", return_value=True), patch(
-                "prairieking.policy.firing_destination", side_effect=[goal, None, goal]) as search:
-            for offset, delta in ((0, 0), (9, .05), (0, .10)):
-                player = replace(base.player, box=Box(108 + offset, 348, 24, 24))
-                state = replace(base, player=player, enemies=(boss,), captured_at=100 + delta)
-                action = policy.choose(state, age=0)
-            self.assertNotIn("route around", action.reason)
-            self.assertIsNone(policy.firing_goal)
-            policy.choose(replace(state, captured_at=100.30), age=0)
-            self.assertIn(goal, search.call_args.kwargs["excluded"])
-            policy.choose(replace(state, captured_at=100.65), age=0)
-            self.assertNotIn(goal, search.call_args.kwargs["excluded"])
+        policy.run_key = state.run_key
+        policy.last_move = Direction.LEFT
+        with patch("prairieking.policy.firing_destination", return_value=(216, 360)):
+            action = policy.choose(state, age=0, command_seconds=.05)
+        self.assertNotIn("route around blockers", action.reason)
+        self.assertIsNone(policy.firing_goal)
 
-    def test_short_escape_uses_open_gap_without_crossing_walls(self):
+    def test_p2_short_step_escapes_attack_mode_blocked_freeze(self):
+        # Cornered in attack_mode: every full .25s stride either hits a wall or drops below radius=12,
+        # which previously forced blocked=True -> STOP. A real .05s step away from the threat stays clear.
         base = self.blocked_state()
-        # Only a short step toward the centre fits before the next bend.
-        walls = (Box(56, 300, 48, 120), Box(100, 296, 96, 48),
-                 Box(100, 376, 96, 48), Box(151, 340, 48, 48))
-        state = replace(base, obstacles=walls, shot_obstacles=())
-        decision = RulePolicy().plan(state, age=0)
+        player = Track(0, "player", Box(72, 72, 24, 24), 1)
+        walls = (Box(0, 0, 48, 768), Box(0, 0, 768, 48), Box(120, 48, 48, 48), Box(48, 120, 48, 48))
+        enemy = Track(2, "enemy", Box(134, 134, 48, 48), 1, vx=-40, vy=-40, health=2)
+        state = replace(base, player=player, enemies=(enemy,), bullets=(), obstacles=walls, shot_obstacles=(),
+                        combat=replace(base.combat, sprite_x=72, sprite_y=72),
+                        native={"held_item": 9, "effects": [0] * 11, "scalars": [0] * 28})
+        decision = RulePolicy().plan(state, age=0, command_seconds=.05)
         self.assertTrue(decision.context.attack_mode)
-        self.assertFalse(any(g > 0 for g in decision.context.clearance))
-        self.assertIs(decision.actions[0].move, Direction.RIGHT)
-        self.assertIn("short clearance escape", decision.actions[0].reason)
-        sealed = replace(state, obstacles=walls + (Box(136, 340, 48, 48),))
-        self.assertIs(RulePolicy().choose(sealed, age=0).move, Direction.STOP)
+        self.assertFalse(any(c > 0 for c in decision.context.clearance))
+        action = decision.action_for(TacticalAction.BALANCED)
+        self.assertIsNot(action.move, Direction.STOP)
+        self.assertFalse(action.use_item)
+        self.assertIn("tight-space short-step escape", action.reason)
+        self.assertEqual(action.valid_for, .05)
 
-    def test_surrounded_attack_frame_relaxes_clearance_without_aim_or_loot(self):
+    def test_p2_short_step_slips_away_and_triggers_survival_item_when_pinned(self):
+        # Pinned near a corner with no safe .25s moves (sd==0) and a smoke bomb held:
+        # must move away with a short step and fire the survival item when clearance <= 6px.
         base = self.blocked_state()
-        # A full stride approaches one of the four enemies too closely.
-        enemies = tuple(Track(i, "enemy", Box(120 + dx - 12, 360 + dy - 12, 24, 24), 1)
-                        for i, (dx, dy) in enumerate(((70, 0), (-70, 0), (0, 70), (0, -70)), 1))
-        state = replace(base, enemies=enemies, obstacles=(), shot_obstacles=())
-        decision = RulePolicy().plan(state, age=0)
-        self.assertTrue(decision.context.attack_mode)
-        self.assertFalse(any(g > 0 for g in decision.context.clearance))
-        self.assertIn("short clearance escape", decision.actions[0].reason)
-        self.assertEqual(decision.actions[0].move.value[0], 1)
-        self.assertFalse(decision.rl_effective)
+        player = Track(0, "player", Box(60, 60, 24, 24), 1)
+        walls = (Box(0, 0, 48, 768), Box(0, 0, 768, 48), Box(108, 48, 48, 48))
+        enemy = Track(2, "enemy", Box(52, 118, 48, 48), 1, vx=0, vy=-100, health=2)
+        native = {"held_item": 9, "effects": [0] * 11, "scalars": [0] * 28}
+        state = replace(base, player=player, enemies=(enemy,), bullets=(), obstacles=walls, shot_obstacles=(),
+                        combat=replace(base.combat, sprite_x=60, sprite_y=60), native=native)
+        decision = RulePolicy().plan(state, age=0, command_seconds=.05)
+        self.assertFalse(any(c > 0 for c in decision.context.clearance))
+        action = decision.action_for(TacticalAction.BALANCED)
+        self.assertTrue(action.use_item)
+        self.assertIsNot(action.move, Direction.STOP)
+        self.assertEqual(action.move.value[1], -1)
+
+    def test_p3_tiered_loot_steps_one_tile_for_high_value_and_nearby_coin(self):
+        # Enemy directly to the right keeps alignment zero on y=360. A nearby 5-coin or 1-coin
+        # just one tile below (y=408) should draw BALANCED down to collect it when loot_safe.
+        base = self.blocked_state()
+        enemy = replace(base.enemies[0], box=Box(432, 336, 48, 48))
+        for kind, value in ((0, 1), (1, 5), (8, 0)):
+            with self.subTest(kind=kind, value=value):
+                native = {"held_item": -1, "effects": [0] * 11, "scalars": [0] * 28,
+                          "pickups": [{"id": 11, "x": 120, "y": 408, "kind": kind,
+                                       "value": value, "remaining_ms": 10000}]}
+                state = replace(base, enemies=(enemy,), bullets=(), obstacles=(), shot_obstacles=(), native=native)
+                decision = RulePolicy().plan(state, age=0)
+                self.assertEqual(decision.action_for(TacticalAction.BALANCED).move.value[1], 1)
+
+    def test_p3_combat_full_pocket_swaps_for_nearby_strong_item_and_keeps_zero_residual_parity(self):
+        # Holding smoke bomb (9) in safe combat with >=2 enemies and a machine gun (3) 1 tile away:
+        # BALANCED and residual zero vector both step toward the strong item and spend held item to swap.
+        base = self.blocked_state()
+        enemies = (replace(base.enemies[0], identifier=1, box=Box(480, 336, 48, 48)),
+                   replace(base.enemies[0], identifier=2, box=Box(540, 336, 48, 48)))
+        native = {"held_item": 9, "effects": [0] * 11, "scalars": [0] * 28,
+                  "pickups": [{"id": 22, "x": 120, "y": 408, "kind": 3, "value": 0, "remaining_ms": 8000}]}
+        state = replace(base, enemies=enemies, bullets=(), obstacles=(), shot_obstacles=(), native=native)
+        plain = RulePolicy().plan(state, age=0)
+        res = RulePolicy().plan(state, age=0, residual=True)
+        action = plain.action_for(TacticalAction.BALANCED)
+        self.assertEqual(action.move.value[1], 1)
+        self.assertTrue(action.use_item)
+        self.assertEqual(res.action_for(None), action)
+        # Residual actor can still hold the reserve item with delta[4] < -0.5.
+        self.assertFalse(RulePolicy().residual_action(state, res, (0, 0, 0, 0, -1), command_seconds=.05, dps_aim=False).use_item)
+        # With only 1 enemy, do not spend a reserve smoke bomb/nuke just for a weapon pickup.
+        single = replace(state, enemies=(enemies[0],))
+        self.assertFalse(RulePolicy().plan(single, age=0).action_for(TacticalAction.BALANCED).use_item)
+        # Never spend a reserve item just to pick up zombie mode (kind=5).
+        zombie = replace(state, native={**native, "pickups": [{**native["pickups"][0], "kind": 5}]})
+        self.assertFalse(RulePolicy().plan(zombie, age=0).action_for(TacticalAction.BALANCED).use_item)
+
+    def test_p3_crowded_wave_limits_single_coin_detour_to_one_and_a_half_tiles(self):
+        # With >=3 enemies (crowded), a 1-coin 2 tiles away (96px) keeps conservative weight (.55)
+        # and does not pull BALANCED off a clean firing alignment; 1 tile away (48px) still collects.
+        base = self.blocked_state()
+        enemies = tuple(replace(base.enemies[0], identifier=i, box=Box(432 + i * 48, 336, 48, 48)) for i in range(3))
+        far_coin = {"held_item": -1, "effects": [0] * 11, "scalars": [0] * 28,
+                    "pickups": [{"id": 31, "x": 120, "y": 456, "kind": 0, "value": 1, "remaining_ms": 10000}]}
+        near_coin = {**far_coin, "pickups": [{**far_coin["pickups"][0], "y": 408}]}
+        far_state = replace(base, enemies=enemies, bullets=(), obstacles=(), shot_obstacles=(), native=far_coin)
+        near_state = replace(far_state, native=near_coin)
+        self.assertEqual(RulePolicy().plan(far_state, age=0).action_for(TacticalAction.BALANCED).move.value[1], 0)
+        self.assertEqual(RulePolicy().plan(near_state, age=0).action_for(TacticalAction.BALANCED).move.value[1], 1)
 
     def test_short_route_checks_bullet_after_player_stops(self):
         # The rightward step ends at x=129. The bullet crosses y=360

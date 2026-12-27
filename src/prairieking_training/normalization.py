@@ -6,7 +6,7 @@ from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
-from prairieking.real_observation import OBSERVATION_SIZE
+from prairieking.real_observation import OBSERVATION_SIZE, RESIDUAL_SIZE
 
 MEMBER = "vecnormalize.npz"
 CLIP_OBS, CLIP_REWARD, EPSILON = 5.0, 10.0, 1e-8
@@ -39,10 +39,11 @@ def make_normalizer(vector, gamma, stats=None, *, training=True):
         # placeholder environment is needed for evaluation and actor export.
         from gymnasium import spaces
         from stable_baselines3.common.running_mean_std import RunningMeanStd
+        shape = stats["obs_mean"].shape
         normalizer = VecNormalize.__new__(VecNormalize)
         normalizer.__setstate__({
-            "obs_rms": RunningMeanStd(shape=OBS_SHAPE), "ret_rms": RunningMeanStd(),
-            "observation_space": spaces.Box(-1, 1, shape=OBS_SHAPE, dtype=np.float32),
+            "obs_rms": RunningMeanStd(shape=shape), "ret_rms": RunningMeanStd(),
+            "observation_space": spaces.Box(-1, 1, shape=shape, dtype=np.float32),
             "norm_obs_keys": None,
             "training": False, "norm_reward": False, "norm_obs": True,
             "clip_obs": CLIP_OBS, "clip_reward": CLIP_REWARD, "epsilon": EPSILON, "gamma": gamma,
@@ -51,15 +52,19 @@ def make_normalizer(vector, gamma, stats=None, *, training=True):
         normalizer = VecNormalize(vector, training=training, norm_obs=True, norm_reward=training,
                                   clip_obs=CLIP_OBS, clip_reward=CLIP_REWARD, epsilon=EPSILON, gamma=gamma)
     if stats is not None:
-        validate_stats(stats, gamma)
+        validate_stats(stats, gamma, normalizer.observation_space.shape)
         set_stats(normalizer, stats)
     return normalizer
 
 
-def validate_stats(stats, gamma):
+def validate_stats(stats, gamma, obs_shape=OBS_SHAPE):
+    if obs_shape not in (OBS_SHAPE, (RESIDUAL_SIZE,)):
+        raise ValueError("Invalid observation shape")
     if set(stats) != set(STAT_SHAPES):
         raise ValueError("Incomplete VecNormalize statistics")
     for name, shape in STAT_SHAPES.items():
+        if name in ("obs_mean", "obs_var"):
+            shape = obs_shape
         value = stats[name]
         if value.dtype != np.float64 or value.shape != shape or not np.isfinite(value).all():
             raise ValueError(f"Invalid VecNormalize statistic: {name}")
@@ -71,16 +76,17 @@ def validate_stats(stats, gamma):
 
 
 def encode_stats(stats, gamma):
-    validate_stats(stats, gamma)
+    shape = stats["obs_mean"].shape
+    validate_stats(stats, gamma, shape)
     stream = BytesIO()
     np.savez_compressed(stream, **stats)
     data = stream.getvalue()
-    return data, manifest(data)
+    return data, manifest(data, shape)
 
 
-def manifest(data):
+def manifest(data, shape=OBS_SHAPE):
     return {"format": "vecnormalize-npz-v1", "sha256": hashlib.sha256(data).hexdigest(),
-            "obs_shape": list(OBS_SHAPE), "clip_obs": CLIP_OBS,
+            "obs_shape": list(shape), "clip_obs": CLIP_OBS,
             "clip_reward": CLIP_REWARD, "epsilon": EPSILON, "finite": True}
 
 
@@ -91,7 +97,8 @@ def read_stats(archive, document):
             if model.namelist().count(MEMBER) != 1 or model.getinfo(MEMBER).file_size > 32768:
                 raise ValueError("Missing or oversized VecNormalize member")
             data = model.read(MEMBER)
-        if document.get("normalization") != manifest(data):
+        shape = (RESIDUAL_SIZE,) if document["config"].get("schema") == 8 else OBS_SHAPE
+        if document.get("normalization") != manifest(data, shape):
             raise ValueError("VecNormalize statistics and manifest do not match")
         with ZipFile(BytesIO(data)) as stats_archive:
             entries = stats_archive.infolist()
@@ -101,7 +108,7 @@ def read_stats(archive, document):
                 raise ValueError("Invalid VecNormalize archive entries")
         with np.load(BytesIO(data), allow_pickle=False) as arrays:
             stats = {name: arrays[name] for name in STAT_SHAPES}
-        validate_stats(stats, document["config"]["gamma"])
+        validate_stats(stats, document["config"]["gamma"], shape)
         return stats
     except (BadZipFile, KeyError, TypeError) as error:
         raise ValueError("Invalid VecNormalize checkpoint data") from error

@@ -4,15 +4,21 @@ import argparse
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event, Lock
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import json
+import os
 from pathlib import Path
+import re
 import sys
+from tempfile import NamedTemporaryFile
 
 
 EVALUATION_SEED = 2000000
 DEFAULT_EPISODES = 10
 CONFIRMATION_SEEDS = tuple(range(EVALUATION_SEED + 100, EVALUATION_SEED + 120))
+SCREEN_SEEDS = list(range(EVALUATION_SEED, EVALUATION_SEED + DEFAULT_EPISODES))
+RELEASE_SEEDS = list(range(2003000, 2003100))
+POLISH_THRESHOLD = .90
 SURVIVAL_LOCKS = ("pre_final_boss_rate", "deathless_pre_final_boss_rate", "mean_lives_lost")
 CURRICULUM_REFERENCES = {
     "curriculum_stage2_deathless": ("curriculum_stage1_clear_v2", SURVIVAL_LOCKS),
@@ -37,10 +43,10 @@ def _seeds(episodes, seed, seeds):
 
 
 def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, guard=None, *,
-             normalizer=None, seeds=None, parallel=False, rule_params=None, outcomes=None):
+             normalizer=None, seeds=None, parallel=False, rule_params=None, outcomes=None, progress=None):
     seed_list = _seeds(episodes, seed, seeds)
     reports = evaluate_reports(model, config, seed_list, guard=guard, normalizer=normalizer,
-                               parallel=parallel, rule_params=rule_params)
+                               parallel=parallel, rule_params=rule_params, progress=progress)
     if outcomes is not None:
         outcomes.extend({"terminal_reason": report["terminal_reason"], "life_lost": report["life_lost"],
                          "pre_final_boss": bool(report["pre_final_boss"]),
@@ -48,7 +54,8 @@ def evaluate(model, config, episodes=DEFAULT_EPISODES, seed=EVALUATION_SEED, gua
     return _aggregate_reports(reports, seed_list)
 
 
-def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, parallel=False, rule_params=None):
+def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, parallel=False,
+                     rule_params=None, progress=None):
     """One connection per worker. Completion order never changes the seed/report pairing."""
     from prairieking_training.env import EVENT_KEYS, NavigationStalled, OriginalGameEnv
 
@@ -61,6 +68,7 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
     workers = min(len(ports), len(seed_list)) if parallel else 1
     reports = [None] * len(seed_list)
     lock, stopped = Lock(), Event()
+    log_stream = sys.stderr if progress is None else progress
 
     def check():
         if stopped.is_set():
@@ -72,21 +80,22 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
     def run(worker):
         env = OriginalGameEnv(config["environment"], config["rewards"], index=worker, rule_params=rule_params,
                               check_resources=check, gamma=config["gamma"],
-                              baseline=model is None)
+                              baseline=model is None, **({"schema": 8} if config.get("schema") == 8 else {}))
         try:
             if any(env.connection.hello.get(key) != value for key, value in config["engine"].items()):
                 raise ValueError("Evaluation must use the original game version recorded in the checkpoints")
             for index in range(worker, len(seed_list), workers):
                 check()
                 current = seed_list[index]
-                print(f"[RL evaluate] episode={index + 1}/{len(seed_list)}; seed={current}", file=sys.stderr, flush=True)
+                print(f"[RL evaluate] episode={index + 1}/{len(seed_list)}; seed={current}", file=log_stream, flush=True)
                 try:
                     observation, _ = env.reset(seed=current)
                     while True:
                         tactic = None
                         if model is not None:
                             with lock:
-                                tactic = int(model.predict(normalizer.normalize_obs(observation), deterministic=True)[0].item())
+                                prediction = model.predict(normalizer.normalize_obs(observation), deterministic=True)[0]
+                                tactic = prediction if config.get("schema") == 8 else int(prediction.item())
                         observation, _, terminated, truncated, info = env.step(tactic)
                         if truncated:
                             raise RuntimeError("Cannot compare an incomplete original game")
@@ -96,7 +105,7 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
                                 raise RuntimeError("Evaluation reached an unexpected original-game terminal outcome")
                             if episode["terminal_reason"] == "game_over":
                                 last = (episode.get("deaths") or {}).get("last") or "unknown"
-                                print(f"[RL evaluate] seed={current} failed: {last}", file=sys.stderr, flush=True)
+                                print(f"[RL evaluate] seed={current} failed: {last}", file=log_stream, flush=True)
                             reports[index] = episode
                             break
                 except NavigationStalled as error:
@@ -115,7 +124,7 @@ def evaluate_reports(model, config, seeds, *, guard=None, normalizer=None, paral
                                    terminal_reason="navigation_stalled", time_limit=0,
                                    r=sum(reward_terms.values()), levels=sorted(levels))
                     reports[index] = episode
-                    print(f"[RL evaluate] seed={current} stalled: {detail}", file=sys.stderr, flush=True)
+                    print(f"[RL evaluate] seed={current} stalled: {detail}", file=log_stream, flush=True)
         finally:
             env.close()
 
@@ -163,6 +172,7 @@ def _combat_metrics(reports):
 
 
 def _aggregate_reports(reports, seed_list):
+    from prairieking_training.env import DEATH_CATEGORIES
     from prairieking_training.train import episode_progress
 
     episodes = len(seed_list)
@@ -172,16 +182,26 @@ def _aggregate_reports(reports, seed_list):
                      for seed, r in zip(seed_list, reports) if r.get("stalled")]
     totals = {key: Counter() for key in ("by_stage", "by_cause", "flags")}
     first_loss_stages = Counter()
+    categories = Counter(dict.fromkeys(DEATH_CATEGORIES, 0))
+    first_categories = categories.copy()
     failed_seeds = {}
     for index, report in enumerate(reports):
         deaths = report.get("deaths") or {}
+        categories.update(deaths.get("by_category", {}))
         if deaths.get("first"):
             first_loss_stages[deaths["first"]["stage"]] += 1
+            if category := deaths["first"].get("category"):
+                first_categories[category] += 1
         for key, counts in totals.items():
             counts.update(deaths.get(key, {}))
         if not report["pre_final_boss"] and not report.get("stalled") and deaths.get("last"):
             failed_seeds[str(seed_list[index])] = deaths["last"]
     breakdown = {key: dict(counts.most_common()) for key, counts in totals.items()}
+    # Never turn missing telemetry from older episodes into zero deaths.
+    if sum(categories.values()) == sum(r["life_lost"] for r in reports):
+        breakdown["by_category"] = dict(categories)
+    if sum(first_categories.values()) == sum(r["life_lost"] > 0 for r in reports):
+        breakdown["first_loss_by_category"] = dict(first_categories)
     if first_loss_stages or not any(r["life_lost"] for r in reports):
         breakdown["first_loss_by_stage"] = dict(first_loss_stages.most_common())
     wins = [r for r in reports if r["victory"] > 0]
@@ -232,7 +252,9 @@ def holdout_checks(optimized, baseline, document):
     seeds = _seeds(None, None, optimized["seeds"])
     selected = (document.get("evaluation") or {}).get("metrics", {}).get("seeds", [])
     selection_seeds = set(range(EVALUATION_SEED, EVALUATION_SEED + DEFAULT_EPISODES)).union(selected, CONFIRMATION_SEEDS)
+    phase = (document.get("evaluation") or {}).get("phase", "clear")
     return {
+        "phase_floor": phase_eligible(optimized, phase),
         "paired_seeds": baseline["seeds"] == seeds and optimized["episodes"] == baseline["episodes"] == len(seeds),
         "at_least_20_seeds": len(seeds) >= 20,
         "outside_selection_seeds": selection_seeds.isdisjoint(seeds),
@@ -257,6 +279,51 @@ def _holdout(optimized, baseline, document, model_rows, rule_rows):
             "pairs": [{"seed": seed, "optimized": model, "baseline": rule,
                        "life_lost_delta": model["life_lost"] - rule["life_lost"]}
                       for seed, model, rule in zip(optimized["seeds"], model_rows, rule_rows, strict=True)]}
+
+
+def phase_eligible(metrics, phase):
+    if metrics["stall_rate"]:
+        return False
+    if phase == "clear":
+        return True
+    if phase not in ("deathless", "polish"):
+        raise ValueError("Unknown residual curriculum phase")
+    return (metrics["pre_final_boss_rate"] == 1 and
+            (phase == "deathless" or metrics["deathless_pre_final_boss_rate"] >= POLISH_THRESHOLD))
+
+
+def verified_phase(screen, confirmation):
+    if screen["seeds"] != SCREEN_SEEDS or confirmation["seeds"] != list(CONFIRMATION_SEEDS):
+        raise ValueError("Unexpected residual screen or confirmation seeds")
+    return confirmed_phase(screen, confirmation)
+
+
+def confirmed_phase(screen, confirmation):
+    for phase in ("polish", "deathless"):
+        if all(phase_eligible(m, phase) for m in (screen, confirmation)):
+            return phase
+    return "clear"
+
+
+def residual_promotion(reference, candidate, phase="clear"):
+    if not phase_eligible(candidate, phase) or survival_regressions(reference, candidate):
+        return None
+    for key in SURVIVAL_LOCKS:
+        if candidate[key] != reference[key]:
+            return key
+    if phase != "polish":
+        return None
+    if candidate["mean_stages_reached"] < reference["mean_stages_reached"]:
+        return None
+    change = compare_reports(reference, candidate)
+    seconds = change["paired_goal_seconds_delta"]
+    if seconds is not None and round(seconds, 6):
+        return "paired_goal_seconds" if seconds < 0 else None
+    for key in ("item_pickup_rate", "damage_per_shot"):
+        a, b = reference.get(key), candidate.get(key)
+        if a is not None and b is not None and a != b:
+            return key if b > a else None
+    return None
 
 
 def promotion_reason(reference, candidate, *, locked_metrics=(), survival_only=False):
@@ -301,15 +368,97 @@ def promotion_reason(reference, candidate, *, locked_metrics=(), survival_only=F
     return "item_pickup_rate" if pickup is not None and pickup > 0 else None
 
 
+def _check_path(path):
+    if not path.parent.is_dir() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Invalid report destination: {path}")
+    for part in (path.absolute(), *path.absolute().parents):
+        if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+            raise ValueError(f"Refusing linked report destination: {part}")
+
+
+def _report_text(data):
+    # JSON escapes embedded newlines. Fold short fields, keeping each trace sample on its own line.
+    encoded = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=0, separators=(",", ":"))
+    rows = []
+    for token in encoded.split("\n"):
+        if (not rows or token.startswith(('"-', '"seed":', '"first_loss":', '"trace":', '"by_category":'))
+                or rows[-1].startswith('"-') or len(rows[-1]) + len(token) > 88):
+            rows.append(token)
+        else:
+            rows[-1] += token
+    return "\n".join(rows) + "\n"
+
+
+def write_json(path, data):
+    """Replace only after a complete, finite JSON document has been closed."""
+    _check_path(path)
+    pending = None
+    try:
+        with NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=path.parent,
+                                suffix=".pending.json", delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(_report_text(data))
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def _summary(report):
+    entries = report.get("checkpoints")
+    if entries:
+        winner = report.get("promotion", {}).get("candidate")
+        entry = next((e for e in entries if e["checkpoint"] == winner), entries[-1])
+        metrics = entry["metrics"]
+        label = f"checkpoint={entry['steps']}"
+        delta = entry.get("comparison_to_reference") or entry.get("comparison_to_previous")
+    elif "holdout" in report:
+        metrics, label = report["optimized"], "PPO"
+        delta = report["holdout"]["comparison_to_baseline"]
+    else:
+        metrics, label = (report["baseline"], "rules") if "pairs" in report else (report, "PPO")
+        delta = report.get("comparison_to_previous")
+
+    def survival(m):
+        return (f"goal={m['pre_final_boss_rate']:.1%} deathless={m['deathless_pre_final_boss_rate']:.1%} "
+                f"lost={m['mean_lives_lost']:.2f} stalled={m['stall_rate']:.1%}")
+
+    print(f"[RL evaluate] {label} episodes={metrics['episodes']}")
+    print(survival(metrics))
+    for key in ("by_category", "first_loss_by_category"):
+        counts = metrics["deaths"].get(key, {})
+        print(key, " ".join(f"{k}={v}" for k, v in counts.items()) or "unavailable")
+    if "holdout" in report:
+        print(f"rules {survival(report['baseline'])} passed={report['holdout']['passed']}")
+    if delta:
+        print(f"delta goal={delta['pre_final_boss_rate_delta']:+.1%} "
+              f"deathless={delta['deathless_pre_final_boss_rate_delta']:+.1%} lost={delta['mean_lives_lost_delta']:+.2f}")
+    if "promotion" in report:
+        print(f"promotion={report['promotion']['status']}")
+    print("saved=eval_latest.json", flush=True)
+
+
 def main(argv=None):
-    # Recovery, checkpoint publishing and export can also print diagnostics.
-    with redirect_stdout(sys.stderr):
-        result = _run_evaluation(argv)
-    print(json.dumps(result, indent=2), flush=True)
+    from prairieking_training import train
+
+    parser, args, seeds = _parse_args(argv)
+    latest = train.PROJECT / "eval_latest.json"
+    if not args.stdout_json:
+        _check_path(latest)
+    with open(os.devnull, "w") as sink, redirect_stdout(sink):
+        result = _run_evaluation(parser, args, seeds)
+    if args.output is not None and (args.stdout_json or args.output.absolute() != latest):
+        write_json(args.output, result)
+    if args.stdout_json:
+        # The parent validates the champion and seeds before publishing the report.
+        print(json.dumps(result, allow_nan=False), flush=True)
+    else:
+        write_json(latest, result)
+        _summary(result)
     return 0
 
 
-def _run_evaluation(argv):
+def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", type=Path, nargs="+", metavar="MODEL",
                         help="Model archives in training order for same-seed comparison")
@@ -319,28 +468,37 @@ def _run_evaluation(argv):
     parser.add_argument("--compare-baseline", action="store_true", help="Replay the same seeds with balanced rules")
     parser.add_argument("--rules-against", type=Path, metavar="HOLDOUT",
                         help="Only replay the rules on a paired report's seeds using its checkpoint config")
-    parser.add_argument("--output", type=Path, help="Also save a new eval_*.json report without overwriting files")
+    parser.add_argument("--output", type=Path, help="Atomically replace an additional eval_*.json report")
+    parser.add_argument("--stdout-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--promote", action="store_true",
                         help="Publish only a candidate that improves on the selected model or balanced rules")
     parser.add_argument("--survival-only", action="store_true",
                         help="Require a survival improvement and recheck the winner on 20 additional seeds")
     parser.add_argument("--port", type=int, help="Override the local/SSH-forwarded original adapter port")
+    parser.add_argument("--min-available-mb", type=int, help="Override the host available memory guard floor (256..8192)")
     args = parser.parse_args(argv)
+    if args.min_available_mb is not None and not 256 <= args.min_available_mb <= 8192:
+        parser.error("--min-available-mb must be between 256 and 8192")
     if args.rules_against and (len(args.models) != 1 or args.promote or args.compare_baseline or args.seeds is not None
                                or args.episodes != DEFAULT_EPISODES):
         parser.error("--rules-against requires one checkpoint and uses the report's seeds without promotion")
     if args.survival_only and not args.promote:
         parser.error("--survival-only requires --promote")
-    if args.output is not None and (not args.output.match("eval_*.json") or not args.output.parent.is_dir()
-                                    or args.output.exists() or args.output.is_symlink()):
-        parser.error("--output requires an unused eval_*.json filename in an existing directory")
     try:
+        if args.output is not None:
+            if not re.fullmatch(r"eval_[\w.-]+\.json", args.output.name):
+                parser.error("--output requires an eval_*.json filename")
+            _check_path(args.output)
         seeds = _seeds(args.episodes, EVALUATION_SEED,
                        None if args.seeds is None else [int(n) for n in args.seeds.split(",")])
     except ValueError as error:
         parser.error(str(error))
     if args.survival_only and not set(seeds).isdisjoint(CONFIRMATION_SEEDS):
         parser.error("Selection and confirmation seeds must be distinct")
+    return parser, args, seeds
+
+
+def _run_evaluation(parser, args, seeds):
     options = {"seeds": seeds, "parallel": args.parallel}
     import torch
     from prairieking import SURVIVAL_SELECTION
@@ -353,9 +511,16 @@ def _run_evaluation(argv):
     if any(doc["training_contract"] != contract for doc in documents[1:]):
         parser.error("Compare checkpoints with the same rules, rewards and original game contract")
     saved_config = documents[0]["config"]
+    residual = saved_config.get("schema") == 8
     config = saved_config
+    if residual and args.promote:
+        if seeds != SCREEN_SEEDS:
+            parser.error("Residual selection requires the ten designated selection seeds")
+        args.survival_only = True
     if args.port is not None:
-        config = {**saved_config, "environment": {**saved_config["environment"], "ports": [args.port]}}
+        config = {**config, "environment": {**config["environment"], "ports": [args.port]}}
+    if args.min_available_mb is not None:
+        config = {**config, "min_available_mb": args.min_available_mb}
     output = selected = selected_document = selected_sha256 = None
     previous_output = previous_champion = previous_document = None
     locked_metrics = ()
@@ -383,16 +548,22 @@ def _run_evaluation(argv):
     guard.check(force=True)
 
     paired = args.compare_baseline and not args.promote and len(args.models) == 1
-    model_rows, rule_rows = ([], []) if paired else (None, None)
+    model_rows = [] if len(args.models) == 1 and not args.promote else None
+    rule_rows = [] if paired else None
+
+    def replay(*positional, **kwargs):
+        # Keep concise per-episode progress visible while silencing per-command shop/navigation chatter.
+        progress = sys.stderr
+        with open(os.devnull, "w") as sink, redirect_stderr(sink):
+            return evaluate(*positional, progress=progress, **kwargs)
 
     def evaluate_checkpoint(path, document, *, batch=seeds):
-        print(f"[RL evaluate] checkpoint={path}; steps={document['num_timesteps']}", file=sys.stderr, flush=True)
         stats = read_stats(path, document)
         normalizer = make_normalizer(None, document["config"]["gamma"], stats, training=False)
         model = load_verified_model(path, document)
         # Preserve the predecessor's aim capability when comparing across curricula.
         own_config = {**config, "rewards": document["config"]["rewards"]}
-        return evaluate(model, own_config, len(batch), guard=guard, normalizer=normalizer, outcomes=model_rows,
+        return replay(model, own_config, len(batch), guard=guard, normalizer=normalizer, outcomes=model_rows,
                         seeds=batch, parallel=args.parallel)
 
     if args.rules_against:
@@ -406,7 +577,7 @@ def _run_evaluation(argv):
             parser.error("Holdout baseline and paired seeds disagree")
         old["goal_seconds_by_seed"] = {int(k): v for k, v in old["goal_seconds_by_seed"].items()}
         rows = []
-        current = evaluate(None, config, guard=guard, seeds=seeds, parallel=args.parallel, outcomes=rows)
+        current = replay(None, config, guard=guard, seeds=seeds, parallel=args.parallel, outcomes=rows)
         result = {"baseline": current, "comparison_to_previous": compare_reports(old, current),
                   "pairs": [{"seed": p["seed"], "current": row,
                              "life_lost_delta": row["life_lost"] - p["baseline"]["life_lost"]}
@@ -420,18 +591,15 @@ def _run_evaluation(argv):
                 entry["comparison_to_previous"] = compare_reports(results[-1]["metrics"], metrics)
             results.append(entry)
         result = {"checkpoints": results} if len(results) > 1 or args.promote else results[0]["metrics"]
+        if model_rows is not None and not paired:
+            result["episodes_by_seed"] = dict(zip(seeds, model_rows, strict=True))
     if args.compare_baseline or (args.promote and selected is None and previous_champion is None):
-        print("[RL evaluate] balanced rules", file=sys.stderr, flush=True)
         if paired:
             result = {"optimized": result}
-        result["baseline"] = evaluate(None, config, len(seeds), guard=guard, outcomes=rule_rows, **options)
+        result["baseline"] = replay(None, config, len(seeds), guard=guard, outcomes=rule_rows, **options)
         if paired:
             summary = _holdout(result["optimized"], result["baseline"], documents[0], model_rows, rule_rows)
             result["holdout"] = summary
-            failed = [name for name, ok in summary["checks"].items() if not ok]
-            print(f"[RL holdout] pairs={len(seeds)} passed={summary['passed']} failed={failed} "
-                  f"target_90_met={summary['target_90_met']} target_100_met={summary['target_100_met']}",
-                  file=sys.stderr, flush=True)
     if args.promote:
         stage_metrics = None
         if previous_champion is not None:
@@ -445,8 +613,15 @@ def _run_evaluation(argv):
         reference_path = selected or previous_champion
         result["reference"] = {"checkpoint": str(reference_path) if reference_path else "balanced_rules",
                                "metrics": reference}
+        incumbent_report = (selected_document or {}).get("evaluation") or {}
+        phase = incumbent_report.get("phase", "clear")
         winner = None
         winning_reason = None
+        def improvement(control, candidate):
+            if residual:
+                return residual_promotion(control, candidate, phase)
+            return promotion_reason(control, candidate, locked_metrics=locked_metrics, survival_only=args.survival_only)
+
         for index, entry in enumerate(results):
             metrics = entry["metrics"]
             entry["comparison_to_reference"] = compare_reports(reference, metrics)
@@ -454,14 +629,19 @@ def _run_evaluation(argv):
                 entry["curriculum_regressions"] = survival_regressions(stage_metrics, metrics, locked_metrics)
                 if entry["curriculum_regressions"]:
                     continue
-            reason = promotion_reason(reference, metrics, locked_metrics=locked_metrics, survival_only=args.survival_only)
-            if reason and (winner is None or promotion_reason(results[winner]["metrics"], metrics,
-                                                               locked_metrics=locked_metrics,
-                                                               survival_only=args.survival_only)):
+            if residual and incumbent_report.get("confirmation") and survival_regressions(
+                    incumbent_report["metrics"], metrics):
+                continue
+            reason = improvement(reference, metrics)
+            # A tied full screen can still improve the second batch and unlock a phase.
+            if (residual and phase != "polish" and not reason and metrics["pre_final_boss_rate"] == 1
+                    and phase_eligible(metrics, phase) and not survival_regressions(reference, metrics)):
+                reason = "confirmation_only"
+            if reason and (winner is None or improvement(results[winner]["metrics"], metrics)):
                 winner = index
                 winning_reason = reason
         if args.survival_only and winner is not None:
-            print("[RL evaluate] confirming survival on 20 additional seeds", file=sys.stderr, flush=True)
+            screened = results[winner]["checkpoint"]
             batch = list(CONFIRMATION_SEEDS)
             candidate = evaluate_checkpoint(args.models[winner], documents[winner], batch=batch)
             controls = {}
@@ -470,19 +650,26 @@ def _run_evaluation(argv):
             if previous_champion is not None:
                 controls["previous_stage"] = evaluate_checkpoint(previous_champion, previous_document, batch=batch)
             if not controls:
-                controls["balanced_rules"] = evaluate(None, config, len(batch), guard=guard, seeds=batch,
+                controls["balanced_rules"] = replay(None, config, len(batch), guard=guard, seeds=batch,
                                                        parallel=args.parallel)
             regressions = {name: survival_regressions(control, candidate) for name, control in controls.items()}
             passed = candidate["stall_rate"] == 0 and not any(regressions.values())
-            result["confirmation"] = {"candidate": results[winner]["checkpoint"], "metrics": candidate,
+            if residual:
+                if incumbent_report.get("confirmation"):
+                    regressions["recorded_champion"] = survival_regressions(incumbent_report["confirmation"], candidate)
+                control = next(iter(controls.values()))
+                passed = phase_eligible(candidate, phase) and not any(regressions.values())
+                if passed and winning_reason == "confirmation_only":
+                    winning_reason = residual_promotion(control, candidate, phase)
+                    if not winning_reason:
+                        winner = None
+            result["confirmation"] = {"candidate": screened, "metrics": candidate,
                                       "controls": controls, "regressions": regressions, "passed": passed}
             if not passed:
-                print(f"[RL evaluate] confirmation failed: stalls={candidate['stall_rate']}, "
-                      f"regressions={regressions}", file=sys.stderr, flush=True)
                 winner = None
         if winner is None:
             result["promotion"] = {"status": "kept", "checkpoint": result["reference"]["checkpoint"]}
-            if selected is not None:
+            if selected is not None and not residual:
                 policy = output / "policy.npz"
                 export_current = False
                 if matching_pair(policy):
@@ -513,19 +700,27 @@ def _run_evaluation(argv):
                       "reference": reference, "comparison": entry["comparison_to_reference"],
                       "criterion": winning_reason, "candidate_sha256": document["sha256"],
                       "reference_sha256": selected_sha256 or (previous_document["sha256"] if previous_document else None)}
+            if residual:
+                confirmed = result["confirmation"]["metrics"]
+                next_phase = verified_phase(entry["metrics"], confirmed)
+                anchors = dict(incumbent_report.get("anchors", {}))
+                if phase == "clear" and next_phase != "clear":
+                    anchors["clear_anchor"] = document["sha256"]
+                if phase != "polish" and next_phase == "polish":
+                    anchors["deathless_anchor"] = document["sha256"]
+                phase_start = (document["num_timesteps"] if next_phase != phase else
+                               incumbent_report.get("phase_start", 0))
+                report.update(phase=next_phase, phase_start=phase_start, anchors=anchors,
+                              confirmation={k: confirmed[k] for k in (*SURVIVAL_LOCKS, "stall_rate", "seeds")})
             model = load_verified_model(args.models[winner], document)
             promotion_config = {**document["config"], "output": saved_config["output"]}
-            save_model(model, output, "best_model", promotion_config, report=report, publish=True,
+            save_model(model, output, "best_model", promotion_config, report=report, publish=not residual,
                        normalization=read_stats(args.models[winner], document))
+            if residual:
+                from prairieking_training.train import ensure_phase_anchors
+                ensure_phase_anchors(output / "best_model.zip")
             result["promotion"] = {"status": "promoted", "candidate": entry["checkpoint"],
                                    "checkpoint": str(output / "best_model.zip"), "criterion": report["criterion"]}
-    if args.output is not None:
-        with args.output.open("x", encoding="utf-8") as stream:
-            json.dump(result, stream, indent=2, allow_nan=False)
-        print(f"[RL evaluate] report={args.output}", file=sys.stderr, flush=True)
-        if args.rules_against:
-            # The per-seed one-second traces are already saved in the report.
-            return {key: result[key] for key in ("baseline", "comparison_to_previous")}
     return result
 
 
